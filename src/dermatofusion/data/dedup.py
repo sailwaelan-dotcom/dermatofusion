@@ -1,0 +1,351 @@
+"""4-level deduplication (isic_id, patient/lesion, pHash64, embedding cosine) and leakage-free splits."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter, defaultdict
+from itertools import combinations
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from pydantic import BaseModel, Field
+from scipy.fft import dctn
+
+from dermatofusion.data.hospitals import (
+    COMMERCIAL_THREE_SITES,
+    NAMED_LOHO_FIVE_CLUSTERS,
+)
+from dermatofusion.data.isic_client import ISICRecord
+from dermatofusion.provenance import TrackConfig
+
+
+class UnionFind:
+    """Disjoint-set data structure with path compression and union by rank."""
+
+    def __init__(self, n: int) -> None:
+        self.parent = list(range(n))
+        self.rank = [0] * n
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> bool:
+        ra = self.find(a)
+        rb = self.find(b)
+        if ra == rb:
+            return False
+        if self.rank[ra] < self.rank[rb]:
+            ra, rb = rb, ra
+        self.parent[rb] = ra
+        if self.rank[ra] == self.rank[rb]:
+            self.rank[ra] += 1
+        return True
+
+
+def compute_phash64(image: Image.Image) -> int:
+    """Compute a 64-bit perceptual hash using a 32x32 2D DCT (top-left 8x8)."""
+    gray = image.convert("L").resize((32, 32), Image.Resampling.BICUBIC)
+    arr = np.asarray(gray, dtype=np.float32)
+    dct = dctn(arr, type=2, norm="ortho")
+    low_freq = dct[:8, :8].flatten()
+    ac_coeffs = low_freq[1:]  # exclude DC (0, 0)
+    median = float(np.median(ac_coeffs))
+    bits = (low_freq > median).astype(np.uint64)
+    val = 0
+    for idx, bit in enumerate(bits):
+        if int(bit):
+            val |= 1 << idx
+    # Signed int64 conversion for Parquet compatibility
+    if val >= (1 << 63):
+        val -= 1 << 64
+    return val
+
+
+def hamming_distance64(a: int, b: int) -> int:
+    """Return Hamming distance between two 64-bit integer hashes."""
+    ua = a & 0xFFFFFFFFFFFFFFFF
+    ub = b & 0xFFFFFFFFFFFFFFFF
+    return (ua ^ ub).bit_count()
+
+
+def merge_exact_isic_ids(records: list[ISICRecord]) -> tuple[list[ISICRecord], dict[str, int]]:
+    """Merge duplicate isic_id records, tracking pairwise collection overlaps."""
+    grouped: dict[str, list[ISICRecord]] = defaultdict(list)
+    for rec in records:
+        grouped[rec.isic_id].append(rec)
+
+    overlap_counts: Counter[str] = Counter()
+    merged: list[ISICRecord] = []
+
+    for isic_id in sorted(grouped):
+        items = grouped[isic_id]
+        colls = sorted({cid for r in items for cid in r.source_collection_ids})
+        if len(colls) >= 2:
+            for c1, c2 in combinations(colls, 2):
+                overlap_counts[f"{c1}<->{c2}"] += 1
+
+        # Prefer named hospital cluster over anonymous
+        named = [r for r in items if r.hospital_cluster != "anonymous"]
+        primary = named[0] if named else items[0]
+        data = primary.model_dump()
+        data["source_collection_ids"] = colls
+        for other in items:
+            if other is primary:
+                continue
+            for field in (
+                "age_approx",
+                "sex",
+                "anatom_site",
+                "patient_id",
+                "lesion_id",
+                "diagnosis_confirm_type",
+                "fitzpatrick_skin_type",
+                "clin_size_long_diam_mm",
+                "phash64",
+            ):
+                if data.get(field) is None and getattr(other, field) is not None:
+                    data[field] = getattr(other, field)
+        merged.append(ISICRecord.model_validate(data))
+
+    return merged, dict(sorted(overlap_counts.items()))
+
+
+class DedupAuditResult(BaseModel):
+    """Summary and group assignment from 4-level deduplication."""
+
+    input_count: int
+    unique_isic_count: int
+    num_groups: int
+    level1_exact_merges: int
+    level2_patient_lesion_links: int
+    level3_phash_links: int
+    level4_embedding_links: int
+    collection_overlaps: dict[str, int] = Field(default_factory=dict)
+    group_id_by_isic: dict[str, str] = Field(default_factory=dict)
+
+
+def deduplicate_records(
+    records: list[ISICRecord],
+    *,
+    embeddings: np.ndarray | None = None,
+    phash_max_hamming: int = 6,
+    embedding_min_cosine: float = 0.95,
+) -> tuple[list[ISICRecord], DedupAuditResult]:
+    """Run 4-level deduplication on ISICRecords and return unique records + audit."""
+    unique_records, overlaps = merge_exact_isic_ids(records)
+    n = len(unique_records)
+    uf = UnionFind(n)
+
+    # Level 2: patient_id (scoped by hospital) and lesion_id (global when >= 6 chars)
+    l2_links = 0
+    patient_buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
+    lesion_buckets: dict[str, list[int]] = defaultdict(list)
+    for idx, rec in enumerate(unique_records):
+        if rec.patient_id and rec.patient_id.strip():
+            patient_buckets[(rec.hospital_cluster, rec.patient_id.strip())].append(idx)
+        if rec.lesion_id and len(rec.lesion_id.strip()) >= 6:
+            lesion_buckets[rec.lesion_id.strip()].append(idx)
+
+    for bucket in list(patient_buckets.values()) + list(lesion_buckets.values()):
+        head = bucket[0]
+        for other in bucket[1:]:
+            if uf.union(head, other):
+                l2_links += 1
+
+    # Level 3: pHash64 via 4x16-bit band indexing
+    l3_links = 0
+    band_buckets: list[dict[int, list[int]]] = [defaultdict(list) for _ in range(4)]
+    for idx, rec in enumerate(unique_records):
+        if rec.phash64 is None:
+            continue
+        uh = rec.phash64 & 0xFFFFFFFFFFFFFFFF
+        for b in range(4):
+            band = (uh >> (b * 16)) & 0xFFFF
+            band_buckets[b][band].append(idx)
+
+    checked_pairs: set[tuple[int, int]] = set()
+    for b_map in band_buckets:
+        for idxs in b_map.values():
+            if len(idxs) < 2:
+                continue
+            for i_pos in range(len(idxs)):
+                a = idxs[i_pos]
+                ha = unique_records[a].phash64
+                if ha is None:
+                    continue
+                for j_pos in range(i_pos + 1, len(idxs)):
+                    b = idxs[j_pos]
+                    pair = (a, b) if a < b else (b, a)
+                    if pair in checked_pairs:
+                        continue
+                    checked_pairs.add(pair)
+                    hb = unique_records[b].phash64
+                    if hb is not None and hamming_distance64(ha, hb) <= phash_max_hamming:
+                        if uf.union(a, b):
+                            l3_links += 1
+
+    # Level 4: Batched cosine similarity on L2-normalized embeddings
+    l4_links = 0
+    if embeddings is not None and n > 1:
+        if len(embeddings) != n:
+            raise ValueError(f"embeddings length ({len(embeddings)}) != unique records ({n})")
+        emb = np.asarray(embeddings, dtype=np.float32)
+        norms = np.linalg.norm(emb, axis=1, keepdims=True)
+        norms = np.maximum(norms, 1e-12)
+        emb_norm = emb / norms
+        block = 1024
+        for start in range(0, n, block):
+            end = min(start + block, n)
+            sims = emb_norm[start:end] @ emb_norm[start:].T
+            rows, cols = np.where(sims >= embedding_min_cosine)
+            for r_off, c_off in zip(rows, cols, strict=True):
+                i = start + int(r_off)
+                j = start + int(c_off)
+                if j <= i:
+                    continue
+                if uf.union(i, j):
+                    l4_links += 1
+
+    root_to_gid: dict[int, str] = {}
+    group_id_by_isic: dict[str, str] = {}
+    for idx, rec in enumerate(unique_records):
+        root = uf.find(idx)
+        if root not in root_to_gid:
+            root_to_gid[root] = f"grp_{len(root_to_gid):07d}"
+        group_id_by_isic[rec.isic_id] = root_to_gid[root]
+
+    audit = DedupAuditResult(
+        input_count=len(records),
+        unique_isic_count=n,
+        num_groups=len(root_to_gid),
+        level1_exact_merges=len(records) - n,
+        level2_patient_lesion_links=l2_links,
+        level3_phash_links=l3_links,
+        level4_embedding_links=l4_links,
+        collection_overlaps=overlaps,
+        group_id_by_isic=group_id_by_isic,
+    )
+    return unique_records, audit
+
+
+class FoldSplit(BaseModel):
+    """One leakage-free evaluation fold."""
+
+    fold_name: str
+    holdout_site: str
+    train_isic_ids: list[str]
+    test_isic_ids: list[str]
+
+
+class SplitManifest(BaseModel):
+    """Locked split manifest with quarantine audit and SHA-256."""
+
+    track_id: str
+    eval_protocol: str
+    total_eligible_records: int
+    quarantined_cross_site_groups: list[str] = Field(default_factory=list)
+    anonymous_promoted_to_site: dict[str, int] = Field(default_factory=dict)
+    folds: list[FoldSplit]
+    manifest_sha256: str = ""
+
+
+def build_leakage_free_splits(
+    records: list[ISICRecord],
+    dedup_result: DedupAuditResult,
+    track: TrackConfig,
+) -> SplitManifest:
+    """Build leakage-free LOHO or 3-site external splits from deduplicated records."""
+    allowed_tiers = set(track.allowed_data_tiers)
+    eligible = [r for r in records if r.license_tier in allowed_tiers]
+
+    eval_sites = (
+        list(track.loho_sites)
+        if track.eval_protocol == "five_fold_loho"
+        else list(track.external_sites)
+    )
+    if not eval_sites:
+        eval_sites = (
+            list(NAMED_LOHO_FIVE_CLUSTERS)
+            if track.eval_protocol == "five_fold_loho"
+            else list(COMMERCIAL_THREE_SITES)
+        )
+    eval_site_set = set(eval_sites)
+
+    groups: dict[str, list[ISICRecord]] = defaultdict(list)
+    for rec in eligible:
+        gid = dedup_result.group_id_by_isic.get(rec.isic_id, f"isic:{rec.isic_id}")
+        groups[gid].append(rec)
+
+    quarantined: list[str] = []
+    promoted_anon: Counter[str] = Counter()
+    resolved_site_by_gid: dict[str, str] = {}
+
+    for gid, grp in sorted(groups.items()):
+        named_eval_sites = {r.hospital_cluster for r in grp if r.hospital_cluster in eval_site_set}
+        if len(named_eval_sites) > 1:
+            quarantined.append(gid)
+            continue
+        if len(named_eval_sites) == 1:
+            target_site = next(iter(named_eval_sites))
+            resolved_site_by_gid[gid] = target_site
+            anon_count = sum(1 for r in grp if r.hospital_cluster == "anonymous")
+            if anon_count > 0:
+                promoted_anon[target_site] += anon_count
+        else:
+            # Train-only pool (anonymous, DERM12345, chile_sk, etc.)
+            resolved_site_by_gid[gid] = "train_pool"
+
+    folds: list[FoldSplit] = []
+    for holdout_site in eval_sites:
+        train_ids: list[str] = []
+        test_ids: list[str] = []
+        for gid, grp in sorted(groups.items()):
+            site = resolved_site_by_gid.get(gid)
+            if site is None:
+                continue  # quarantined cross-site group
+            ids = [r.isic_id for r in grp]
+            if site == holdout_site:
+                test_ids.extend(ids)
+            else:
+                train_ids.extend(ids)
+
+        if set(train_ids) & set(test_ids):
+            raise RuntimeError(f"Leakage detected in fold '{holdout_site}'")
+        folds.append(
+            FoldSplit(
+                fold_name=f"holdout_{holdout_site}",
+                holdout_site=holdout_site,
+                train_isic_ids=sorted(train_ids),
+                test_isic_ids=sorted(test_ids),
+            )
+        )
+
+    manifest = SplitManifest(
+        track_id=track.track_id.value,
+        eval_protocol=track.eval_protocol,
+        total_eligible_records=len(eligible),
+        quarantined_cross_site_groups=sorted(quarantined),
+        anonymous_promoted_to_site=dict(sorted(promoted_anon.items())),
+        folds=folds,
+    )
+    payload_bytes = json.dumps(
+        manifest.model_dump(exclude={"manifest_sha256"}), sort_keys=True
+    ).encode("utf-8")
+    manifest.manifest_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+    return manifest
+
+
+def save_split_manifest(manifest: SplitManifest, path: Path) -> None:
+    """Save SplitManifest to JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+
+def load_split_manifest(path: Path) -> SplitManifest:
+    """Load SplitManifest from JSON."""
+    return SplitManifest.model_validate_json(path.read_text(encoding="utf-8"))

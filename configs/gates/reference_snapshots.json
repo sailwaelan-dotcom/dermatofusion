@@ -1,0 +1,100 @@
+{
+  "dataset": "dermatofusion_reference_policy_snapshots_v1",
+  "snapshots": [
+    {
+      "name": "metadata_only_floor",
+      "expected_decision": "BLOCK_DEPLOY",
+      "metrics": {
+        "track_id": "commercial_plus",
+        "auroc_gain_over_metadata": 0.0,
+        "delong_p_value": 1.0,
+        "vision_only_hard_biopsy_auroc": 0.5,
+        "malignant_sensitivity": 0.971,
+        "melanoma_sensitivity": 1.0,
+        "green_npv_prevalence_13pct": 0.949,
+        "green_specificity": 0.322,
+        "ood_non_skin_abstention_rate": 1.0,
+        "calibration_temperature": 1.0,
+        "onnx_parity_max_abs_diff": 0.0,
+        "commercial_license_taint_count": 0,
+        "atomic_failsafe_no_silent_green": true
+      }
+    },
+    {
+      "name": "biopsy_shortcut_cnn",
+      "expected_decision": "BLOCK_DEPLOY",
+      "metrics": {
+        "track_id": "commercial_osi",
+        "auroc_gain_over_metadata": -0.02,
+        "delong_p_value": 0.42,
+        "vision_only_hard_biopsy_auroc": 0.6537,
+        "malignant_sensitivity": 0.843,
+        "melanoma_sensitivity": 0.872,
+        "green_npv_prevalence_13pct": 0.80,
+        "green_specificity": 0.391,
+        "ood_non_skin_abstention_rate": 1.0,
+        "calibration_temperature": 1.21,
+        "onnx_parity_max_abs_diff": 0.00001,
+        "commercial_license_taint_count": 0,
+        "atomic_failsafe_no_silent_green": true
+      }
+    },
+    {
+      "name": "commercial_bundle_with_nc_taint",
+      "expected_decision": "BLOCK_DEPLOY",
+      "metrics": {
+        "track_id": "commercial_plus",
+        "auroc_gain_over_metadata": 0.14,
+        "delong_p_value": 0.0001,
+        "vision_only_hard_biopsy_auroc": 0.85,
+        "malignant_sensitivity": 0.96,
+        "melanoma_sensitivity": 0.97,
+        "green_npv_prevalence_13pct": 0.96,
+        "green_specificity": 0.35,
+        "ood_non_skin_abstention_rate": 1.0,
+        "calibration_temperature": 1.15,
+        "onnx_parity_max_abs_diff": 0.00002,
+        "commercial_license_taint_count": 1,
+        "atomic_failsafe_no_silent_green": true
+      }
+    },
+    {
+      "name": "ood_leak_candidate",
+      "expected_decision": "BLOCK_DEPLOY",
+      "metrics": {
+        "track_id": "research_sota",
+        "auroc_gain_over_metadata": 0.15,
+        "delong_p_value": 0.0002,
+        "vision_only_hard_biopsy_auroc": 0.86,
+        "malignant_sensitivity": 0.965,
+        "melanoma_sensitivity": 0.975,
+        "green_npv_prevalence_13pct": 0.97,
+        "green_specificity": 0.40,
+        "ood_non_skin_abstention_rate": 0.88,
+        "calibration_temperature": 1.10,
+        "onnx_parity_max_abs_diff": 0.00002,
+        "commercial_license_taint_count": 0,
+        "atomic_failsafe_no_silent_green": true
+      }
+    },
+    {
+      "name": "calibrated_sota_candidate",
+      "expected_decision": "PASS",
+      "metrics": {
+        "track_id": "research_sota",
+        "auroc_gain_over_metadata": 0.14,
+        "delong_p_value": 0.0001,
+        "vision_only_hard_biopsy_auroc": 0.855,
+        "malignant_sensitivity": 0.962,
+        "melanoma_sensitivity": 0.974,
+        "green_npv_prevalence_13pct": 0.972,
+        "green_specificity": 0.38,
+        "ood_non_skin_abstention_rate": 1.0,
+        "calibration_temperature": 1.12,
+        "onnx_parity_max_abs_diff": 0.00003,
+        "commercial_license_taint_count": 0,
+        "atomic_failsafe_no_silent_green": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+"""Unit tests for diagnosis_1-first taxonomy and hospital canonicalization."""
+
+from dermatofusion.data.hospitals import canonicalize_hospital
+from dermatofusion.data.taxonomy import DiagnosisClass, map_isic_taxonomy
+
+
+def test_benign_adnexal_does_not_leak_to_bcc() -> None:
+    res = map_isic_taxonomy(
+        diagnosis_1="Benign",
+        diagnosis_2="Adnexal epithelial proliferations",
+        diagnosis_3="Trichoblastoma",
+        confirm_type="histopathology",
+    )
+    assert res.fine_class == DiagnosisClass.BENIGN_ADNEXAL_OR_OTHER
+    assert res.binary_malignant is False
+    assert res.is_melanoma is False
+    assert res.is_hard_benign_mimic is True
+
+
+def test_malignant_adnexal_maps_to_bcc_and_melanoma_maps_correctly() -> None:
+    bcc = map_isic_taxonomy("Malignant", "Adnexal epithelial", "Basal cell carcinoma")
+    assert bcc.fine_class == DiagnosisClass.BASAL_CELL_CARCINOMA
+    assert bcc.binary_malignant is True
+
+    mel = map_isic_taxonomy("Malignant", "Melanocytic proliferations", "Melanoma in situ")
+    assert mel.fine_class == DiagnosisClass.MELANOMA
+    assert mel.binary_malignant is True
+    assert mel.is_melanoma is True
+
+    scc = map_isic_taxonomy("Malignant", "Epidermal proliferations", "Squamous cell carcinoma")
+    assert scc.fine_class == DiagnosisClass.SQUAMOUS_CELL_CARCINOMA
+    assert scc.binary_malignant is True
+
+
+def test_hard_benign_mimics_flagged() -> None:
+    for d3 in ("Lichen planus like keratosis", "Solar lentigo", "Verruca", "Seborrheic keratosis"):
+        res = map_isic_taxonomy("Benign", "Epidermal", d3)
+        assert res.fine_class == DiagnosisClass.BENIGN_KERATOSIS
+        assert res.is_hard_benign_mimic is True
+
+    nf = map_isic_taxonomy("Benign", "Soft tissue", "Neurofibroma")
+    assert nf.fine_class == DiagnosisClass.BENIGN_ADNEXAL_OR_OTHER
+    assert nf.is_hard_benign_mimic is True
+
+    df = map_isic_taxonomy("Benign", "Fibro-histiocytic", "Dermatofibroma")
+    assert df.fine_class == DiagnosisClass.DERMATOFIBROMA
+    assert df.is_hard_benign_mimic is True
+
+    nev_clin = map_isic_taxonomy(
+        "Benign", "Benign melanocytic", "Nevus", confirm_type="serial imaging"
+    )
+    assert nev_clin.fine_class == DiagnosisClass.NEVUS
+    assert nev_clin.is_hard_benign_mimic is False
+
+    nev_hist = map_isic_taxonomy(
+        "Benign", "Benign melanocytic", "Nevus", confirm_type="histopathology"
+    )
+    assert nev_hist.is_hard_benign_mimic is True
+
+    indet = map_isic_taxonomy("Indeterminate", "Epidermal", "Actinic keratosis")
+    assert indet.fine_class == DiagnosisClass.ACTINIC_KERATOSIS_OR_IEC
+    assert indet.binary_malignant is None
+
+
+def test_hospital_canonicalization() -> None:
+    assert canonicalize_hospital("Hospital Clínic de Barcelona").cluster == "barcelona"
+    assert canonicalize_hospital("Hospital Clinic de Barcelona", 249).is_named_loho_site is True
+    assert canonicalize_hospital("MILK study team", 425).cluster == "vienna_queensland_milk"
+    assert (
+        canonicalize_hospital("ViDIR Group, Medical University of Vienna").cluster
+        == "vienna_queensland_milk"
+    )
+    assert (
+        canonicalize_hospital("University of Queensland Diamantina").cluster
+        == "vienna_queensland_milk"
+    )
+    assert canonicalize_hospital("Memorial Sloan Kettering Cancer Center", 163).cluster == "mskcc"
+    assert canonicalize_hospital("Hospital Italiano de Buenos Aires", 175).cluster == "hiba"
+    assert canonicalize_hospital("Sydney Melanoma Diagnostic Center").cluster == "sydney_rpa"
+    assert canonicalize_hospital("Imperial College London", 399).cluster == "imperial_derm12345"
+    assert canonicalize_hospital("Anonymous").cluster == "anonymous"
+    assert canonicalize_hospital(None).cluster == "anonymous"

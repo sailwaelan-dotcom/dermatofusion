@@ -1,0 +1,21 @@
+track_id: commercial_osi
+allowed_data_tiers:
+  - OSI_PERMISSIVE
+allowed_weight_licenses:
+  - MIT
+  - APACHE_2_0
+eval_protocol: three_site_external
+external_sites:
+  - mskcc
+  - hiba
+  - sydney_rpa
+backbones:
+  - name: convnextv2_base
+    weight_license: MIT
+    role: local_cnn
+  - name: dinov2_large_reg4
+    weight_license: APACHE_2_0
+    role: ssl_vit_ood_cbr
+  - name: eva02_large
+    weight_license: MIT
+    role: auxiliary_vit

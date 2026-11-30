@@ -1,0 +1,12 @@
+vision_beats_metadata_min_auroc_gain: 0.08
+vision_beats_metadata_max_delong_p: 0.01
+vision_only_hard_biopsy_min_auroc: 0.80
+malignant_min_sensitivity: 0.95
+melanoma_min_sensitivity: 0.95
+green_min_npv_prevalence_13pct: 0.90
+green_min_specificity: 0.20
+ood_non_skin_min_abstention_rate: 1.0
+calibration_min_temperature: 1.0
+max_onnx_parity_abs_diff: 0.0001
+require_zero_license_taint_commercial: true
+require_atomic_failsafe_no_silent_green: true

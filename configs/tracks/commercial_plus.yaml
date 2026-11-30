@@ -1,0 +1,23 @@
+track_id: commercial_plus
+allowed_data_tiers:
+  - OSI_PERMISSIVE
+allowed_weight_licenses:
+  - MIT
+  - APACHE_2_0
+  - HAI_DEF_COMMERCIAL
+  - META_DINOV3_COMMERCIAL
+eval_protocol: three_site_external
+external_sites:
+  - mskcc
+  - hiba
+  - sydney_rpa
+backbones:
+  - name: convnextv2_base
+    weight_license: MIT
+    role: local_cnn
+  - name: dinov3_large
+    weight_license: META_DINOV3_COMMERCIAL
+    role: ssl_vit_ood_cbr
+  - name: medsiglip_448
+    weight_license: HAI_DEF_COMMERCIAL
+    role: medical_concept_aligner
