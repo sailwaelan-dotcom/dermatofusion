@@ -453,11 +453,16 @@ def build_leakage_free_splits(
     resolved_site_by_gid: dict[str, str] = {}
 
     for gid, grp in sorted(groups.items()):
-        named_eval_sites = {r.hospital_cluster for r in grp if r.hospital_cluster in eval_site_set}
-        if len(named_eval_sites) > 1:
+        named_all_sites = {
+            r.hospital_cluster for r in grp if r.hospital_cluster != "anonymous"
+        }
+        named_eval_sites = named_all_sites & eval_site_set
+        if len(named_eval_sites) > 1 or (
+            len(named_eval_sites) == 1 and len(named_all_sites) > 1
+        ):
             quarantined.append(gid)
             continue
-        if len(named_eval_sites) == 1:
+        if len(named_eval_sites) == 1 and len(named_all_sites) == 1:
             target_site = next(iter(named_eval_sites))
             resolved_site_by_gid[gid] = target_site
             anon_count = sum(1 for r in grp if r.hospital_cluster == "anonymous")
@@ -477,6 +482,12 @@ def build_leakage_free_splits(
                 continue  # quarantined cross-site group
             ids = [r.isic_id for r in grp]
             if site == holdout_site:
+                for rec in grp:
+                    if rec.hospital_cluster not in {holdout_site, "anonymous"}:
+                        raise RuntimeError(
+                            f"Cross-site contamination detected in holdout "
+                            f"'{holdout_site}': {rec.hospital_cluster}"
+                        )
                 test_ids.extend(ids)
             else:
                 train_ids.extend(ids)

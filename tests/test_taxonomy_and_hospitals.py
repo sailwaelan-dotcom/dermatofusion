@@ -57,6 +57,26 @@ def test_hard_benign_mimics_flagged() -> None:
     )
     assert nev_hist.is_hard_benign_mimic is True
 
+    # Unspecified clinical benign (e.g., ISIC 2020 serial imaging) is NOT a hard mimic
+    unspec_clin = map_isic_taxonomy(
+        "Benign", None, None, confirm_type="serial imaging showing no change"
+    )
+    assert unspec_clin.fine_class == DiagnosisClass.BENIGN_ADNEXAL_OR_OTHER
+    assert unspec_clin.binary_malignant is False
+    assert unspec_clin.is_hard_benign_mimic is False
+
+    unspec_hist = map_isic_taxonomy("Benign", None, None, confirm_type="histopathology")
+    assert unspec_hist.is_hard_benign_mimic is True
+
+    pbk = map_isic_taxonomy(
+        "Benign",
+        "Benign epidermal proliferations",
+        "Pigmented benign keratosis",
+        confirm_type="histopathology",
+    )
+    assert pbk.fine_class == DiagnosisClass.BENIGN_KERATOSIS
+    assert pbk.is_hard_benign_mimic is True
+
     indet = map_isic_taxonomy("Indeterminate", "Epidermal", "Actinic keratosis")
     assert indet.fine_class == DiagnosisClass.ACTINIC_KERATOSIS_OR_IEC
     assert indet.binary_malignant is None

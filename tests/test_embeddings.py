@@ -445,3 +445,51 @@ def test_colab_notebook_valid_and_cli_commands_parse() -> None:
                         assert args.command is not None
                         parsed_cmds += 1
         assert parsed_cmds >= min_cmds, (nb_rel, parsed_cmds)
+
+
+def test_extractor_rederives_taxonomy_from_raw_sidecar_diagnosis(tmp_path: Path) -> None:
+    """Extractor re-computes taxonomy from diagnosis_1..4 so stale shard sidecars don't leak."""
+    shards_dir = tmp_path / "shards"
+    out_dir = tmp_path / "emb"
+    records = [
+        ISICRecord(
+            isic_id="ISIC_RAW_01",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+            hospital_cluster="mskcc",
+            diagnosis_1="Benign",
+            diagnosis_confirm_type="serial imaging showing no change",
+            fine_class="benign_adnexal_or_other",
+            binary_malignant=False,
+            is_melanoma=False,
+            # Simulate stale pre-fix shard JSON value:
+            is_hard_benign_mimic=True,
+        ),
+        ISICRecord(
+            isic_id="ISIC_RAW_02",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+            hospital_cluster="mskcc",
+            diagnosis_1="Benign",
+            diagnosis_2="Benign epidermal proliferations",
+            diagnosis_3="Pigmented benign keratosis",
+            diagnosis_confirm_type="histopathology",
+            fine_class="benign_adnexal_or_other",
+            binary_malignant=False,
+            is_melanoma=False,
+            is_hard_benign_mimic=True,
+        ),
+    ]
+
+    def _loader(_: ISICRecord) -> Image.Image:
+        return Image.new("RGB", (32, 32), (120, 100, 90))
+
+    build_webdataset_shards(
+        records, _loader, shards_dir, target_size=32, max_samples_per_shard=10
+    )
+    extract_embeddings_from_shards(
+        shards_dir, _DeterministicFakeEncoder("dinov2_large_reg4", dim=4), out_dir
+    )
+    store = load_embedding_store(out_dir, enforce_data_tiers=False)
+    by_id = {r.isic_id: r for r in store.records}
+    assert by_id["ISIC_RAW_01"].is_hard_benign_mimic is False
+    assert by_id["ISIC_RAW_02"].fine_class == "benign_keratosis"
+    assert by_id["ISIC_RAW_02"].is_hard_benign_mimic is True

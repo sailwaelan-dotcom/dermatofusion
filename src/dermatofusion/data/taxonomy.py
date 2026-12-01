@@ -34,6 +34,7 @@ class TaxonomyMapping(BaseModel):
 
 _KERATOSIS_KEYWORDS = (
     "seborrheic keratosis",
+    "benign keratosis",
     "solar lentigo",
     "lentigo",
     "lichen planus",
@@ -142,7 +143,6 @@ def map_isic_taxonomy(
             in {
                 DiagnosisClass.BENIGN_KERATOSIS,
                 DiagnosisClass.DERMATOFIBROMA,
-                DiagnosisClass.BENIGN_ADNEXAL_OR_OTHER,
             }
             or is_histopath
         )

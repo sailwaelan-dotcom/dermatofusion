@@ -188,3 +188,38 @@ def test_dedup_anti_percolation_guards() -> None:
     _, audit_cap = deduplicate_records(cap_recs, max_visual_merge_size=3)
     assert audit_cap.skipped_percolation_links >= 1
     assert audit_cap.max_group_size == 2
+
+
+def test_cross_site_quarantine_blocks_named_train_pool_in_eval_holdout() -> None:
+    """Any group mixing an eval site with another named hospital (even non-eval) is quarantined."""
+    records = [
+        # Eval site linked to named train-pool site (vienna) -> MUST be quarantined
+        _make_rec("ISIC_MV1", "mskcc", lesion_id="LES_CROSS_1"),
+        _make_rec("ISIC_MV2", "vienna_queensland_milk", lesion_id="LES_CROSS_1"),
+        # Eval site linked to imperial_derm12345 -> MUST be quarantined
+        _make_rec("ISIC_MI1", "mskcc", lesion_id="LES_CROSS_2"),
+        _make_rec("ISIC_MI2", "imperial_derm12345", lesion_id="LES_CROSS_2"),
+        # Eval site linked ONLY to anonymous -> promoted safely to holdout_mskcc
+        _make_rec("ISIC_MA1", "mskcc", lesion_id="LES_ANON_OK"),
+        _make_rec("ISIC_MA2", "anonymous", lesion_id="LES_ANON_OK"),
+        # Clean hiba, sydney_rpa, and train_pool records
+        _make_rec("ISIC_H1", "hiba"),
+        _make_rec("ISIC_S1", "sydney_rpa"),
+        _make_rec("ISIC_V1", "vienna_queensland_milk"),
+    ]
+    unique, audit = deduplicate_records(records, phash_max_hamming=-1)
+    comm_plus = load_track_config(Path("configs/tracks/commercial_plus.yaml"))
+    manifest = build_leakage_free_splits(unique, audit, comm_plus)
+
+    assert len(manifest.quarantined_cross_site_groups) == 2
+    assert manifest.anonymous_promoted_to_site == {"mskcc": 1}
+
+    by_id = {r.isic_id: r for r in unique}
+    for fold in manifest.folds:
+        all_ids = set(fold.train_isic_ids) | set(fold.test_isic_ids)
+        for bad in ("ISIC_MV1", "ISIC_MV2", "ISIC_MI1", "ISIC_MI2"):
+            assert bad not in all_ids
+        if fold.holdout_site == "mskcc":
+            assert set(fold.test_isic_ids) == {"ISIC_MA1", "ISIC_MA2"}
+            for iid in fold.test_isic_ids:
+                assert by_id[iid].hospital_cluster in {"mskcc", "anonymous"}

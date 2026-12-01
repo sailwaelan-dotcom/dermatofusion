@@ -93,7 +93,7 @@ dermatofusion audit-splits \
 
 - `--registry` *(Path, requis)*, `--track` *(Path, requis)*, `--output-dir` *(Path, requis)*.
 - `--embeddings` *(Path, défaut `None`)* : store d'embeddings (dossier, `.npz` ou `.npy`) pour le Niveau 4 (et confirmation cosinus des arêtes `pHash`).
-- `--phash-max-hamming` *(int, défaut `2`)*, `--phash-confirm-cosine` *(float, défaut `0.90`)*, `--embedding-min-cosine` *(float, défaut `0.95`)*, `--max-visual-merge-size` *(int, défaut `1000`)*.
+- `--phash-max-hamming` *(int, défaut `2` avec `--embeddings`, sinon `-1` provisoire L1+L2)*, `--phash-confirm-cosine` *(float, défaut `0.90`)*, `--embedding-min-cosine` *(float, défaut `0.95`)*, `--max-visual-merge-size` *(int, défaut `1000`)*.
 
 ---
 

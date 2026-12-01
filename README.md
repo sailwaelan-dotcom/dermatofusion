@@ -19,7 +19,7 @@ DermaFusion couples **2+ complementary vision branches** with a deterministic **
 
 | Stage | Scope | Status |
 |---|---|---|
-| **Phase 0** | ISIC v2 client, 33 key collections, `diagnosis_1`-first taxonomy, hospital canonicalization, parallel resumable 512px WebDataset shards, 4-level dedup, `MetadataOnlyBaseline` | **Ready** |
+| **Phase 0** | ISIC v2 client, 33 key collections, `diagnosis_1`-first taxonomy, hospital canonicalization, parallel resumable 512px WebDataset shards, 4-level dedup, `MetadataOnlyBaseline` | **Verified (152,944 imgs / 102 shards)** |
 | **Phase 1** | Multi-backbone embedding extractor (`DINOv2`, `DINOv3`, `MedSigLIP-448`, `DermLIP`, `PanDerm`), Foundation Probes, DeLong vs Metadata Floor, OOD, CBR, `T >= 1.0` & conformal calibration | **Ready** |
 | **System 1 & Governance** | `resolve_triage_decision`, `ProvenanceGuard`, 12 Policy-as-Code gates, Ed25519 `SignedModelBundle` | **Ready** |
 | **Phase 2** | End-to-end `ConvNeXtV2-Base` fine-tuning, multi-branch fusion, ONNX export + parity (`<= 1e-4`), `[edge]` FastAPI runtime | **Next** (after Phase 1 153k evaluation) |
@@ -27,6 +27,7 @@ DermaFusion couples **2+ complementary vision branches** with a deterministic **
 ## Documentation
 
 - **[Architecture Technique Détaillée](docs/ARCHITECTURE.md)** — Vision, Dual-Track, taxonomie, dédup 4 niveaux, Phase 1 (Probes/OOD/CBR/Calibration), System 1 & Policy Gates.
+- **[ADR-001 : Audit & Cleaning des 153k Données ISIC](docs/ADR_001_DATA_CLEANING.md)** — Retour d'expérience chiffré (33 collections, anti-percolation `pHash64`, quarantaine stricte, plancher métadonnées).
 - **[Runbook Google Colab (153k ISIC)](docs/COLAB_RUNBOOK.md)** — Procédure complète en 2 étapes (CPU puis GPU), Colab Secrets, reprise multi-VM et dépannage.
 - **[Référence CLI](docs/CLI_REFERENCE.md)** — Toutes les commandes `dermatofusion` et leurs options.
 - **[Politique de Sécurité](SECURITY.md)** — Règles RUO, hygiène des secrets/clés et confinement des données.

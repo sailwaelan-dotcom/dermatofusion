@@ -113,6 +113,7 @@ def _cmd_audit_splits(args: argparse.Namespace) -> int:
     track = load_track_config(args.track)
 
     if args.embeddings is not None:
+        eff_phash_hamming = 2 if args.phash_max_hamming is None else args.phash_max_hamming
         unique_ids = sorted({r.isic_id for r in records})
         emb_matrix, present_mask = load_aligned_embeddings(
             args.embeddings,
@@ -124,15 +125,24 @@ def _cmd_audit_splits(args: argparse.Namespace) -> int:
             records,
             embeddings=emb_matrix,
             embedding_present_mask=present_mask,
-            phash_max_hamming=args.phash_max_hamming,
+            phash_max_hamming=eff_phash_hamming,
             phash_confirm_cosine=args.phash_confirm_cosine,
             embedding_min_cosine=args.embedding_min_cosine,
             max_visual_merge_size=args.max_visual_merge_size,
         )
     else:
+        if args.phash_max_hamming is None:
+            eff_phash_hamming = -1
+            print(
+                "WARNING: --embeddings not provided; skipping unconfirmed Level-3 pHash "
+                "(provisional L1+L2 splits only; re-run with --embeddings in Phase 1 to "
+                "lock full 4-level splits)."
+            )
+        else:
+            eff_phash_hamming = args.phash_max_hamming
         unique_records, dedup_audit = deduplicate_records(
             records,
-            phash_max_hamming=args.phash_max_hamming,
+            phash_max_hamming=eff_phash_hamming,
             phash_confirm_cosine=args.phash_confirm_cosine,
             embedding_min_cosine=args.embedding_min_cosine,
             max_visual_merge_size=args.max_visual_merge_size,
@@ -381,7 +391,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_spl.add_argument("--registry", type=Path, required=True)
     p_spl.add_argument("--track", type=Path, required=True)
     p_spl.add_argument("--embeddings", type=Path, default=None)
-    p_spl.add_argument("--phash-max-hamming", type=int, default=2)
+    p_spl.add_argument(
+        "--phash-max-hamming",
+        type=int,
+        default=None,
+        help=(
+            "Max Hamming distance for Level-3 pHash "
+            "(default: 2 when --embeddings is set, -1 provisional L1+L2 when omitted)."
+        ),
+    )
     p_spl.add_argument("--phash-confirm-cosine", type=float, default=0.90)
     p_spl.add_argument("--embedding-min-cosine", type=float, default=0.95)
     p_spl.add_argument("--max-visual-merge-size", type=int, default=1000)

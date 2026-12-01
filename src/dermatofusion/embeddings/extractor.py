@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel
 
+from dermatofusion.data.taxonomy import map_isic_taxonomy
 from dermatofusion.data.webdataset_shards import (
     ShardBuildManifest,
     _atomic_copy_file,
@@ -182,6 +183,28 @@ def _encode_shard(
         for offset, ((isic_id, meta), norm_val) in enumerate(
             zip(batch_metas, norms.tolist(), strict=True)
         ):
+            has_raw_diag = any(
+                meta.get(k) is not None
+                for k in ("diagnosis_1", "diagnosis_2", "diagnosis_3", "diagnosis_4")
+            )
+            if has_raw_diag:
+                tax = map_isic_taxonomy(
+                    meta.get("diagnosis_1"),
+                    meta.get("diagnosis_2"),
+                    meta.get("diagnosis_3"),
+                    meta.get("diagnosis_4"),
+                    confirm_type=meta.get("diagnosis_confirm_type"),
+                )
+                fine_class = tax.fine_class.value
+                binary_malignant = tax.binary_malignant
+                is_melanoma = tax.is_melanoma
+                is_hard_benign_mimic = tax.is_hard_benign_mimic
+            else:
+                fine_class = str(meta.get("fine_class") or "indeterminate")
+                binary_malignant = meta.get("binary_malignant")
+                is_melanoma = bool(meta.get("is_melanoma", False))
+                is_hard_benign_mimic = bool(meta.get("is_hard_benign_mimic", False))
+
             records.append(
                 EmbeddingRecord(
                     row_index=base_idx + offset,
@@ -192,10 +215,10 @@ def _encode_shard(
                         str(meta.get("license_tier") or DataLicenseTier.UNKNOWN_FORBIDDEN.value)
                     ),
                     hospital_cluster=str(meta.get("hospital_cluster") or "anonymous"),
-                    fine_class=str(meta.get("fine_class") or "indeterminate"),
-                    binary_malignant=meta.get("binary_malignant"),
-                    is_melanoma=bool(meta.get("is_melanoma", False)),
-                    is_hard_benign_mimic=bool(meta.get("is_hard_benign_mimic", False)),
+                    fine_class=fine_class,
+                    binary_malignant=binary_malignant,
+                    is_melanoma=is_melanoma,
+                    is_hard_benign_mimic=is_hard_benign_mimic,
                     diagnosis_confirm_type=meta.get("diagnosis_confirm_type"),
                     fitzpatrick_skin_type=meta.get("fitzpatrick_skin_type"),
                     anatom_site=meta.get("anatom_site"),

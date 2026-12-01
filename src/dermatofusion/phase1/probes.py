@@ -597,11 +597,14 @@ def run_phase1_probe_evaluation(
         delong_fus = delong_roc_test(y_test, test_fusion_probs, test_meta_probs)
 
         hist_mask = np.array(
-            [(r.diagnosis_confirm_type or "").strip().lower() == "histopathology" for r in te_recs],
+            [
+                (r.diagnosis_confirm_type or "").strip().lower() == "histopathology"
+                for r in te_isic_recs
+            ],
             dtype=bool,
         )
         mimic_mask = np.array(
-            [bool(r.binary_malignant) or r.is_hard_benign_mimic for r in te_recs],
+            [bool(r.binary_malignant) or r.is_hard_benign_mimic for r in te_isic_recs],
             dtype=bool,
         )
         hist_auroc = _safe_subset_auroc(y_test, test_vis_cal, hist_mask)
