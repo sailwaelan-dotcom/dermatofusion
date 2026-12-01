@@ -1,0 +1,99 @@
+# Runbook Opérationnel Google Colab (153k Images ISIC)
+
+Ce guide décrit pas à pas l'exécution du pipeline complet sur les ~152 944 images dermoscopiques ISIC Archive v2 en deux étapes (**CPU puis GPU**) pour ne consommer aucune unité GPU pendant les téléchargements réseau.
+
+---
+
+## 1. Prérequis (à faire une seule fois)
+
+1. **Google Drive** : prévoir ~12–15 Go libres minimum (avec 20 To, tout l'historique `shard_cache/` et tous les backbones peuvent être conservés).
+2. **Colab Secrets** (icône clé dans la barre latérale gauche de Google Colab) :
+   - `GITHUB_TOKEN` : Fine-grained PAT GitHub en lecture seule (`Contents: Read`) sur le dépôt privé `sailwaelan-dotcom/dermatofusion`.
+   - `HF_TOKEN` : Token Hugging Face (`Read`) requis pour les modèles gatés (`dinov3_large`, `medsiglip_448`, `dermlip`).
+3. **Licences Hugging Face à accepter** avant le run GPU (avec le compte lié à `HF_TOKEN`) :
+   - `facebook/dinov3-vitl16-pretrain-lvd1689m`
+   - `google/medsiglip-448`
+   - `redlessone/DermLIP_PanDerm-base-w-PubMed-256`
+4. *(Optionnel pour `panderm_large`)* : déposer `panderm_ll_data6_checkpoint-499.pth` dans `MyDrive/dermatofusion/checkpoints/`.
+
+---
+
+## 2. Arborescence Google Drive produite
+
+```text
+MyDrive/dermatofusion/
+├── data/
+│   ├── registry.parquet              # ~152 944 enregistrements ISIC + source_collection_ids
+│   └── collection_audit.json         # Stats d'indexation & promotions anonymous -> hôpital
+├── shards/
+│   ├── shard-000000.tar ... 000101   # ~102 shards WebDataset 512px Q90 (~80 Mo/shard)
+│   ├── shards_index.json             # SHA-256 & tailles de chaque shard
+│   ├── shards_manifest.parquet       # Métadonnées + phash64 des images écrites
+│   └── shards_failed.json            # Éventuelles erreurs de téléchargement (si > 0)
+├── embeddings/
+│   ├── dinov2_large_reg4/            # embeddings.npy + index.parquet + embedding_manifest.json + shard_cache/
+│   ├── dinov3_large/
+│   ├── medsiglip_448/
+│   └── dermlip/
+├── splits/
+│   ├── splits_research/              # split_manifest.json + dedup_audit.json (LOHO 5 folds)
+│   ├── splits_commercial_plus/       # (3 sites externes)
+│   └── splits_commercial_osi/        # (3 sites externes)
+└── reports/
+    ├── floor_research/               # metadata_floor_report.{json,md}
+    ├── floor_commercial_plus/
+    ├── phase1_commercial_osi_dinov2/ # phase1_probe_report.{json,md} + artifacts/
+    ├── phase1_commercial_plus_fused/
+    └── phase1_research_sota_fused/
+```
+
+---
+
+## 3. Étape 1 — Runtime CPU : Ingestion & Shards (`phase0_cpu_ingest_and_shards.ipynb`)
+
+1. Ouvrir [phase0_cpu_ingest_and_shards.ipynb](../../runners/colab/phase0_cpu_ingest_and_shards.ipynb) dans Colab et sélectionner **Runtime -> Standard CPU** (0 unité GPU).
+2. Exécuter toutes les cellules (`Run all`) :
+   - Monte Drive et clone le dépôt privé via `GITHUB_TOKEN` (en-tête HTTP éphémère, rien n'est stocké dans `.git/config`).
+   - Lance `dermatofusion ingest-isic --index-collections key --workers 6` (~5–7 min).
+   - Lance `dermatofusion build-shards --workers 24 --resume --sync-dir ...` (~30–60 min). Chaque `.tar` terminé est immédiatement copié atomiquement sur Drive.
+   - Vérifie le SHA-256 de tous les shards sur Drive (`verify_shard_integrity`).
+   - Exécute `drive.flush_and_unmount()` puis `runtime.unassign()` automatiquement à la fin.
+
+> **En cas de déconnexion Colab** : relance simplement le même notebook. `ingest-isic` réutilise `registry.parquet` sur Drive, et `build-shards --resume` saute tous les shards déjà validés sur Drive.
+
+---
+
+## 4. Étape 2 — Runtime GPU (L4 ou A100) : Embeddings & Phase 1 Probes (`phase1_gpu_embeddings_and_probes.ipynb`)
+
+1. Ouvrir [phase1_gpu_embeddings_and_probes.ipynb](../../runners/colab/phase1_gpu_embeddings_and_probes.ipynb) et sélectionner **GPU A100** *(recommandé, ~35–45 min au total)* ou **GPU L4** *(~1h15–1h45)*.
+2. **Astuce vitesse sur L4/T4** : pour `dinov2_large_reg4`, tu peux passer `--img-size 336` dans la cellule `2a` (3× plus rapide que 518 px, avec perte minime pour la dédup Niveau 4). Sur A100, garde 518 px par défaut.
+3. Le notebook exécute dans l'ordre :
+   - `rsync -ah --ignore-existing {DRIVE_ROOT}/shards/ /content/shards/` (indispensable pour la reprise multi-VM).
+   - Extraction résumable shard-par-shard + synchro Drive pour `dinov2_large_reg4`, `dinov3_large`, `medsiglip_448` et `dermlip`.
+   - `audit-splits` Niveau 4 avec `--embeddings /content/embeddings/dinov2_large_reg4` sur les 3 tracks (`research_sota`, `commercial_plus`, `commercial_osi`).
+   - `run-metadata-floor` (référence tabulaire Jour-1).
+   - `run-phase1-probes` sur :
+     - `commercial_osi` (`dinov2_large_reg4`)
+     - `commercial_plus` (`dinov3_large` + `medsiglip_448`)
+     - `research_sota` (`dinov3_large` + `medsiglip_448` + `dermlip`)
+   - Copie des splits/rapports/OOD/CBR vers Drive, `drive.flush_and_unmount()` et `runtime.unassign()`.
+
+---
+
+## 5. Lire les résultats Phase 1 & Décider la suite
+
+Consulte `MyDrive/dermatofusion/reports/phase1_*/phase1_probe_report.md` :
+- **Gain sur le plancher métadonnées** : `Gain >= +0.08` AUROC et `DeLong p < 0.01` ?
+- **Cas difficiles biopsiés (`Hard-Biopsy`)** : `>= 0.80` AUROC ?
+- **Point opératoire clinique** : `Sensibilité >= 95 %`, `Spécificité >= 20 %`, `NPV@13% >= 90 %` ?
+- **OOD & CBR** : `ood_non_skin_abstention_rate == 1.0`, `CBR Top-1` et `k-NN AUROC` cohérents ?
+- **Verdict Policy Gate** : `PASS` ou `BLOCK_DEPLOY` avec la liste exacte des `failed_checks`.
+
+---
+
+## 6. Dépannage rapide
+
+- **`Missing GITHUB_TOKEN in Colab Secrets`** : ajoute un fine-grained PAT (`Contents: Read`) sur `sailwaelan-dotcom/dermatofusion` dans Colab Secrets (activer l'accès notebook).
+- **Erreur `401` / `403` / `gated repo` sur Hugging Face** : accepte la licence sur la page du modèle HF concerné et vérifie `HF_TOKEN` dans Colab Secrets.
+- **CUDA Out-Of-Memory (`OOM`)** : réduis `--batch-size 64` à `--batch-size 32` (ou `16`) sur `extract-embeddings`.
+- **Coupure en plein `extract-embeddings`** : relance la cellule avec `--resume --sync-dir ...` ; les shards déjà présents dans `shard_cache/` sur Drive ne sont pas ré-inférés.

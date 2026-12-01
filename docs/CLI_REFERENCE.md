@@ -1,0 +1,144 @@
+# Référence CLI — `dermatofusion`
+
+Point d'entrée : `dermatofusion <commande> [options]` (défini dans [src/dermatofusion/cli.py](../src/dermatofusion/cli.py)).
+
+---
+
+## 1. `ingest-isic` — Ingestion ISIC Archive v2 & Indexation Collections
+Télécharge les métadonnées ISIC v2, indexe les appartenances aux collections (`source_collection_ids`), promeut les cohortes mono-site anonymes (ex. `MSK-1..5`) et écrit un Parquet atomique.
+
+```bash
+dermatofusion ingest-isic \
+  --query 'image_type:dermoscopic' \
+  --index-collections key \
+  --workers 6 \
+  --collection-audit-out /content/collection_audit.json \
+  --output /content/registry.parquet
+```
+
+- `--query` *(str, défaut `image_type:dermoscopic`)* : filtre de recherche ISIC v2.
+- `--collections` *(int..., défaut `None`)* : restreindre l'ingestion à une liste d'IDs de collections.
+- `--max-per-collection` *(int, défaut `None`)* : plafond d'images par collection/requête (utile pour smoke tests).
+- `--index-collections` *(str..., défaut `key` si `--collections` absent, sinon `none`)* : `key` (33 collections clés), `all` (toutes les collections publiques), `none`, ou liste d'IDs numériques.
+- `--workers` *(int, défaut `6`)* : threads parallèles pour l'indexation des collections.
+- `--collection-audit-out` *(Path, défaut `None`)* : chemin JSON pour `CollectionEnrichmentStats`.
+- `--output` *(Path, requis)* : fichier Parquet de sortie.
+
+---
+
+## 2. `build-shards` — Construction parallèle & résumable des shards WebDataset
+Télécharge les images, calcule `phash64`, redimensionne à `512px` JPEG Q90, écrit des `.tar` séquentiels déterministes et synchronise chaque shard atomiquement vers Drive.
+
+```bash
+dermatofusion build-shards \
+  --registry /content/registry.parquet \
+  --output-dir /content/shards \
+  --sync-dir /content/drive/MyDrive/dermatofusion/shards \
+  --workers 24 \
+  --resume \
+  --target-size 512 \
+  --max-per-shard 1500
+```
+
+- `--registry` *(Path, requis)* : Parquet issu de `ingest-isic`.
+- `--output-dir` *(Path, requis)* : répertoire NVMe local des shards.
+- `--sync-dir` *(Path, défaut `None`)* : répertoire cible Drive pour synchronisation shard-par-shard.
+- `--target-size` *(int, défaut `512`)* : côté maximal en pixels.
+- `--quality` *(int, défaut `90`)* : qualité JPEG.
+- `--max-per-shard` *(int, défaut `1500`)* : nombre maximal d'images par `.tar`.
+- `--workers` *(int, défaut `16`)* : threads parallèles de téléchargement/encodage.
+- `--resume / --no-resume` *(défaut `True`)* : saute les shards déjà validés en local ou sur `--sync-dir`.
+- `--verify-existing / --no-verify-existing` *(défaut `True`)* : contrôle SHA-256 des shards repris.
+- `--max-retries` *(int, défaut `4`)*, `--timeout` *(float, défaut `30.0`)*.
+
+---
+
+## 3. `extract-embeddings` — Extraction Phase 1 multi-backbone
+Extrait des embeddings L2-normalisés depuis les shards `.tar`, avec cache par shard (`shard_cache/`), consolidation O(1) RAM (`embeddings.npy` + `index.parquet` avec `pre_norm_l2` + `embedding_manifest.json`) et contrôle `ProvenanceGuard`.
+
+```bash
+dermatofusion extract-embeddings \
+  --shards-dir /content/shards \
+  --backbone dinov2_large_reg4 \
+  --output-dir /content/embeddings/dinov2_large_reg4 \
+  --sync-dir /content/drive/MyDrive/dermatofusion/embeddings/dinov2_large_reg4 \
+  --batch-size 64 \
+  --dtype float16 \
+  --resume
+```
+
+- `--shards-dir` *(Path, requis)* : répertoire contenant les `.tar` et `shards_index.json`.
+- `--backbone` *(requis)* : `dinov2_large_reg4`, `dinov3_large`, `medsiglip_448`, `panderm_large`, `dermlip`, `dermlip_vit_b16`.
+- `--output-dir` *(Path, requis)*, `--sync-dir` *(Path, défaut `None`)*.
+- `--track` *(Path, défaut `None`)* : YAML track pour filtrer les `license_tier` dès l'extraction et bloquer les poids interdits.
+- `--model-id` *(str, défaut `None`)* : surcharge de l'ID Hugging Face / `timm`.
+- `--checkpoint` *(Path)* & `--panderm-repo` *(Path)* : requis pour `panderm_large` natif.
+- `--img-size` *(int, défaut `None`)* : surcharge de la résolution d'entrée (ex. `336` pour `dinov2_large_reg4`).
+- `--batch-size` *(int, défaut `64`)*, `--dtype` (`float16` | `float32`, défaut `float16`).
+- `--device` *(str, défaut `auto`)*, `--precision` (`auto` | `fp32` | `fp16` | `bf16`, défaut `auto`).
+- `--resume / --no-resume` *(défaut `True`)*, `--verify-existing / --no-verify-existing` *(défaut `True`)*, `--max-shards` *(int, défaut `None`)*.
+
+---
+
+## 4. `audit-splits` — Déduplication 4 niveaux & génération des splits sans fuite
+Exécute les 4 niveaux de déduplication (`isic_id`, `patient/lesion`, `pHash64`, `embedding cosine`), met en quarantaine les groupes multi-sites et génère `split_manifest.json` + `dedup_audit.json`.
+
+```bash
+dermatofusion audit-splits \
+  --registry /content/shards/shards_manifest.parquet \
+  --track configs/tracks/commercial_plus.yaml \
+  --embeddings /content/embeddings/dinov2_large_reg4 \
+  --output-dir /content/splits_commercial_plus
+```
+
+- `--registry` *(Path, requis)*, `--track` *(Path, requis)*, `--output-dir` *(Path, requis)*.
+- `--embeddings` *(Path, défaut `None`)* : store d'embeddings (dossier, `.npz` ou `.npy`) pour le Niveau 4.
+- `--phash-max-hamming` *(int, défaut `6`)*, `--embedding-min-cosine` *(float, défaut `0.95`)*.
+
+---
+
+## 5. `run-metadata-floor` — Évaluation du plancher tabulaire Jour-1
+Évalue `MetadataOnlyBaseline` (`age_approx`, `sex`, `anatom_site`, `anatom_site_special`, `clin_size_long_diam_mm`) hors-fold avec IC 95 % bootstrap et pAUC@0.80.
+
+```bash
+dermatofusion run-metadata-floor \
+  --registry /content/shards/shards_manifest.parquet \
+  --splits /content/splits_commercial_plus/split_manifest.json \
+  --output-dir /content/floor_commercial_plus \
+  --n-bootstrap 500
+```
+
+---
+
+## 6. `run-phase1-probes` — Probes Phase 1, DeLong, OOD, CBR & Calibration
+Entraîne et évalue les probes Phase 1 (mono ou multi-backbone), compare au plancher métadonnées via le test de DeLong apparié, calibre `T >= 1.0`, construit OOD + CBR et vérifie les Policy Gates.
+
+```bash
+dermatofusion run-phase1-probes \
+  --registry /content/shards/shards_manifest.parquet \
+  --splits /content/splits_commercial_plus/split_manifest.json \
+  --track configs/tracks/commercial_plus.yaml \
+  --embeddings /content/embeddings/dinov3_large /content/embeddings/medsiglip_448 \
+  --dedup-audit /content/splits_commercial_plus/dedup_audit.json \
+  --probe logistic \
+  --output-dir /content/phase1_commercial_plus_fused
+```
+
+- `--embeddings` *(Path..., requis)* : un ou plusieurs stores d'embeddings fusionnés horizontalement.
+- `--dedup-audit` *(Path, défaut `None`)* : active la CV interne groupée par `group_id_by_isic`.
+- `--ood-embeddings` *(Path..., défaut `None`)* : store(s) non-skin pour le benchmark d'abstention OOD.
+- `--probe` (`logistic` | `mlp` | `lgbm`, défaut `logistic`).
+- `--n-bootstrap` *(int, défaut `500`)*, `--inner-folds` *(int, défaut `3`)*, `--cbr-top-k` *(int, défaut `5`)*.
+- `--save-artifacts / --no-save-artifacts` *(défaut `True`)* : sauvegarde prédictions Parquet + dossiers OOD/CBR par fold.
+- `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
+
+---
+
+## 7. `verify-gates` — Vérification Policy-as-Code CI
+Vérifie les snapshots de référence (`configs/gates/reference_snapshots.json`) contre `configs/gates/policy_gates.yaml`.
+
+```bash
+dermatofusion verify-gates \
+  --policy configs/gates/policy_gates.yaml \
+  --snapshots configs/gates/reference_snapshots.json
+```
