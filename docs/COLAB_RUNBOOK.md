@@ -51,7 +51,7 @@ MyDrive/dermatofusion/
 
 ## 3. Étape 1 — Runtime CPU : Ingestion & Shards (`phase0_cpu_ingest_and_shards.ipynb`)
 
-1. Ouvrir [phase0_cpu_ingest_and_shards.ipynb](../../runners/colab/phase0_cpu_ingest_and_shards.ipynb) dans Colab et sélectionner **Runtime -> Standard CPU** (0 unité GPU).
+1. Ouvrir [phase0_cpu_ingest_and_shards.ipynb](../runners/colab/phase0_cpu_ingest_and_shards.ipynb) dans Colab et sélectionner **Runtime -> Standard CPU** (0 unité GPU).
 2. Exécuter toutes les cellules (`Run all`) :
    - Monte Drive et clone le dépôt privé via `GITHUB_TOKEN` (en-tête HTTP éphémère, rien n'est stocké dans `.git/config`).
    - Lance `dermatofusion ingest-isic --index-collections key --workers 6` (~5–7 min).
@@ -65,7 +65,8 @@ MyDrive/dermatofusion/
 
 ## 4. Étape 2 — Runtime GPU (L4 ou A100) : Embeddings & Phase 1 Probes (`phase1_gpu_embeddings_and_probes.ipynb`)
 
-1. Ouvrir [phase1_gpu_embeddings_and_probes.ipynb](../../runners/colab/phase1_gpu_embeddings_and_probes.ipynb) et sélectionner **GPU A100** *(recommandé, ~35–45 min au total)* ou **GPU L4** *(~1h15–1h45)*.
+1. Ouvrir [phase1_gpu_embeddings_and_probes.ipynb](../runners/colab/phase1_gpu_embeddings_and_probes.ipynb) et sélectionner **GPU A100** *(recommandé, ~35–45 min au total)* ou **GPU L4** *(~1h15–1h45)*.
+*(Alternative mono-session : [phase0_ingest_shards_and_dedup.ipynb](../runners/colab/phase0_ingest_shards_and_dedup.ipynb) combine les deux étapes, mais consomme du temps GPU pendant `build-shards`.)*
 2. **Astuce vitesse sur L4/T4** : pour `dinov2_large_reg4`, tu peux passer `--img-size 336` dans la cellule `2a` (3× plus rapide que 518 px, avec perte minime pour la dédup Niveau 4). Sur A100, garde 518 px par défaut.
 3. Le notebook exécute dans l'ordre :
    - `rsync -ah --ignore-existing {DRIVE_ROOT}/shards/ /content/shards/` (indispensable pour la reprise multi-VM).

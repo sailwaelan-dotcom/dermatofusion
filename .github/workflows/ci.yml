@@ -57,4 +57,5 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - run: python scripts/verify_policy_gates.py
-      - run: pytest tests/test_provenance.py tests/test_decision_and_bundles.py -v
+      - run: python scripts/verify_docs_sync.py
+      - run: pytest tests/test_provenance.py tests/test_decision_and_bundles.py tests/test_docs_sync.py -v
