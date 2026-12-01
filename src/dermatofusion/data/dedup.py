@@ -25,17 +25,21 @@ from dermatofusion.provenance import TrackConfig
 
 
 class UnionFind:
-    """Disjoint-set data structure with path compression and union by rank."""
+    """Disjoint-set data structure with path compression, union by rank, and component size."""
 
     def __init__(self, n: int) -> None:
         self.parent = list(range(n))
         self.rank = [0] * n
+        self.size = [1] * n
 
     def find(self, x: int) -> int:
         while self.parent[x] != x:
             self.parent[x] = self.parent[self.parent[x]]
             x = self.parent[x]
         return x
+
+    def component_size(self, x: int) -> int:
+        return self.size[self.find(x)]
 
     def union(self, a: int, b: int) -> bool:
         ra = self.find(a)
@@ -45,6 +49,7 @@ class UnionFind:
         if self.rank[ra] < self.rank[rb]:
             ra, rb = rb, ra
         self.parent[rb] = ra
+        self.size[ra] += self.size[rb]
         if self.rank[ra] == self.rank[rb]:
             self.rank[ra] += 1
         return True
@@ -129,33 +134,90 @@ class DedupAuditResult(BaseModel):
     input_count: int
     unique_isic_count: int
     num_groups: int
+    max_group_size: int = 0
     level1_exact_merges: int
     level2_patient_lesion_links: int
     level3_phash_links: int
     level4_embedding_links: int
+    skipped_percolation_links: int = 0
     collection_overlaps: dict[str, int] = Field(default_factory=dict)
     group_id_by_isic: dict[str, str] = Field(default_factory=dict)
+
+
+def _prepare_aligned_embeddings(
+    unique_records: list[ISICRecord],
+    embeddings: np.ndarray,
+    *,
+    embedding_isic_ids: Sequence[str] | None,
+    embedding_present_mask: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    n = len(unique_records)
+    if embedding_isic_ids is not None:
+        if len(embedding_isic_ids) != len(embeddings):
+            raise ValueError(
+                f"embedding_isic_ids length ({len(embedding_isic_ids)}) "
+                f"!= embeddings length ({len(embeddings)})"
+            )
+        id_to_row = {iid: idx for idx, iid in enumerate(embedding_isic_ids)}
+        matched_rec_indices: list[int] = []
+        matched_emb_rows: list[int] = []
+        for rec_idx, rec in enumerate(unique_records):
+            emb_row = id_to_row.get(rec.isic_id)
+            if emb_row is not None:
+                matched_rec_indices.append(rec_idx)
+                matched_emb_rows.append(emb_row)
+        valid_record_indices = np.asarray(matched_rec_indices, dtype=np.int64)
+        valid_emb_matrix = embeddings[matched_emb_rows] if matched_emb_rows else embeddings[:0]
+    elif embedding_present_mask is not None:
+        if len(embeddings) != n or len(embedding_present_mask) != n:
+            raise ValueError(
+                f"embeddings/mask length ({len(embeddings)}/{len(embedding_present_mask)}) "
+                f"!= unique records ({n})"
+            )
+        valid_record_indices = np.where(embedding_present_mask)[0]
+        valid_emb_matrix = embeddings[valid_record_indices]
+    else:
+        if len(embeddings) != n:
+            raise ValueError(f"embeddings length ({len(embeddings)}) != unique records ({n})")
+        valid_record_indices = np.arange(n, dtype=np.int64)
+        valid_emb_matrix = embeddings
+
+    emb = np.asarray(valid_emb_matrix, dtype=np.float32)
+    if len(emb) == 0:
+        return valid_record_indices, emb
+    norms = np.linalg.norm(emb, axis=1, keepdims=True)
+    emb_norm = emb / np.maximum(norms, 1e-12)
+    return valid_record_indices, emb_norm
 
 
 def _level4_embedding_clusters(
     uf: UnionFind,
     valid_record_indices: np.ndarray,
-    emb_matrix: np.ndarray,
+    emb_norm: np.ndarray,
     *,
     embedding_min_cosine: float,
+    max_visual_merge_size: int,
     use_gpu_if_available: bool,
-) -> int:
+) -> tuple[int, int]:
     m = len(valid_record_indices)
     if m <= 1:
-        return 0
-
-    emb = np.asarray(emb_matrix, dtype=np.float32)
-    norms = np.linalg.norm(emb, axis=1, keepdims=True)
-    norms = np.maximum(norms, 1e-12)
-    emb_norm = emb / norms
+        return 0, 0
 
     l4_links = 0
+    skipped_percolation = 0
     block = 512
+
+    def _try_union(i_sub: int, j_sub: int) -> None:
+        nonlocal l4_links, skipped_percolation
+        ri = int(valid_record_indices[i_sub])
+        rj = int(valid_record_indices[j_sub])
+        if uf.find(ri) == uf.find(rj):
+            return
+        if uf.component_size(ri) + uf.component_size(rj) > max_visual_merge_size:
+            skipped_percolation += 1
+            return
+        if uf.union(ri, rj):
+            l4_links += 1
 
     torch_mod = None
     if use_gpu_if_available and m >= 2048:
@@ -177,11 +239,9 @@ def _level4_embedding_clusters(
                 for r_off, c_off in zip(rows.cpu().tolist(), cols.cpu().tolist(), strict=True):
                     i_sub = start + r_off
                     j_sub = start + c_off
-                    if j_sub <= i_sub:
-                        continue
-                    if uf.union(int(valid_record_indices[i_sub]), int(valid_record_indices[j_sub])):
-                        l4_links += 1
-        return l4_links
+                    if j_sub > i_sub:
+                        _try_union(i_sub, j_sub)
+        return l4_links, skipped_percolation
 
     for start in range(0, m, block):
         end = min(start + block, m)
@@ -190,11 +250,9 @@ def _level4_embedding_clusters(
         for r_off, c_off in zip(rows, cols, strict=True):
             i_sub = start + int(r_off)
             j_sub = start + int(c_off)
-            if j_sub <= i_sub:
-                continue
-            if uf.union(int(valid_record_indices[i_sub]), int(valid_record_indices[j_sub])):
-                l4_links += 1
-    return l4_links
+            if j_sub > i_sub:
+                _try_union(i_sub, j_sub)
+    return l4_links, skipped_percolation
 
 
 def deduplicate_records(
@@ -203,8 +261,11 @@ def deduplicate_records(
     embeddings: np.ndarray | None = None,
     embedding_isic_ids: Sequence[str] | None = None,
     embedding_present_mask: np.ndarray | None = None,
-    phash_max_hamming: int = 6,
+    phash_max_hamming: int = 2,
+    phash_confirm_cosine: float = 0.90,
     embedding_min_cosine: float = 0.95,
+    max_visual_merge_size: int = 1000,
+    max_phash_bucket_patients: int = 3,
     use_gpu_if_available: bool = True,
 ) -> tuple[list[ISICRecord], DedupAuditResult]:
     """Run 4-level deduplication on ISICRecords and return unique records + audit."""
@@ -228,97 +289,111 @@ def deduplicate_records(
             if uf.union(head, other):
                 l2_links += 1
 
-    # Level 3: pHash64 via 4x16-bit band indexing
-    l3_links = 0
-    band_buckets: list[dict[int, list[int]]] = [defaultdict(list) for _ in range(4)]
-    for idx, rec in enumerate(unique_records):
-        if rec.phash64 is None:
-            continue
-        uh = rec.phash64 & 0xFFFFFFFFFFFFFFFF
-        for b in range(4):
-            band = (uh >> (b * 16)) & 0xFFFF
-            band_buckets[b][band].append(idx)
+    valid_record_indices: np.ndarray | None = None
+    emb_norm: np.ndarray | None = None
+    emb_norm_by_rec_idx: dict[int, np.ndarray] = {}
+    if embeddings is not None and n > 1:
+        valid_record_indices, emb_norm = _prepare_aligned_embeddings(
+            unique_records,
+            embeddings,
+            embedding_isic_ids=embedding_isic_ids,
+            embedding_present_mask=embedding_present_mask,
+        )
+        for pos, rec_idx in enumerate(valid_record_indices.tolist()):
+            emb_norm_by_rec_idx[rec_idx] = emb_norm[pos]
 
-    checked_pairs: set[tuple[int, int]] = set()
-    for b_map in band_buckets:
-        for idxs in b_map.values():
-            if len(idxs) < 2:
+    # Level 3: pHash64 via 4x16-bit band indexing with anti-percolation & cosine guards
+    l3_links = 0
+    skipped_percolation = 0
+    if phash_max_hamming >= 0:
+        degenerate_hashes: set[int] = set()
+        if not emb_norm_by_rec_idx and max_phash_bucket_patients > 0:
+            patients_by_phash: dict[int, set[tuple[str, str]]] = defaultdict(set)
+            for rec in unique_records:
+                if rec.phash64 is not None and rec.patient_id and rec.patient_id.strip():
+                    patients_by_phash[rec.phash64].add(
+                        (rec.hospital_cluster, rec.patient_id.strip())
+                    )
+            degenerate_hashes = {
+                ph
+                for ph, pids in patients_by_phash.items()
+                if len(pids) > max_phash_bucket_patients
+            }
+
+        band_buckets: list[dict[int, list[int]]] = [defaultdict(list) for _ in range(4)]
+        for idx, rec in enumerate(unique_records):
+            if rec.phash64 is None or rec.phash64 in degenerate_hashes:
                 continue
-            for i_pos in range(len(idxs)):
-                a = idxs[i_pos]
-                ha = unique_records[a].phash64
-                if ha is None:
+            uh = rec.phash64 & 0xFFFFFFFFFFFFFFFF
+            for b in range(4):
+                band = (uh >> (b * 16)) & 0xFFFF
+                band_buckets[b][band].append(idx)
+
+        checked_pairs: set[tuple[int, int]] = set()
+        for b_map in band_buckets:
+            for idxs in b_map.values():
+                if len(idxs) < 2:
                     continue
-                for j_pos in range(i_pos + 1, len(idxs)):
-                    b = idxs[j_pos]
-                    if uf.find(a) == uf.find(b):
+                for i_pos in range(len(idxs)):
+                    a = idxs[i_pos]
+                    ha = unique_records[a].phash64
+                    if ha is None:
                         continue
-                    pair = (a, b) if a < b else (b, a)
-                    if pair in checked_pairs:
-                        continue
-                    checked_pairs.add(pair)
-                    hb = unique_records[b].phash64
-                    if hb is not None and hamming_distance64(ha, hb) <= phash_max_hamming:
+                    for j_pos in range(i_pos + 1, len(idxs)):
+                        b = idxs[j_pos]
+                        if uf.find(a) == uf.find(b):
+                            continue
+                        pair = (a, b) if a < b else (b, a)
+                        if pair in checked_pairs:
+                            continue
+                        checked_pairs.add(pair)
+                        hb = unique_records[b].phash64
+                        if hb is None or hamming_distance64(ha, hb) > phash_max_hamming:
+                            continue
+                        if a in emb_norm_by_rec_idx and b in emb_norm_by_rec_idx:
+                            cos_ab = float(np.dot(emb_norm_by_rec_idx[a], emb_norm_by_rec_idx[b]))
+                            if cos_ab < phash_confirm_cosine:
+                                continue
+                        if uf.component_size(a) + uf.component_size(b) > max_visual_merge_size:
+                            skipped_percolation += 1
+                            continue
                         if uf.union(a, b):
                             l3_links += 1
 
     # Level 4: Batched cosine similarity on aligned L2-normalized embeddings
     l4_links = 0
-    if embeddings is not None and n > 1:
-        if embedding_isic_ids is not None:
-            if len(embedding_isic_ids) != len(embeddings):
-                raise ValueError(
-                    f"embedding_isic_ids length ({len(embedding_isic_ids)}) "
-                    f"!= embeddings length ({len(embeddings)})"
-                )
-            id_to_row = {iid: idx for idx, iid in enumerate(embedding_isic_ids)}
-            matched_rec_indices: list[int] = []
-            matched_emb_rows: list[int] = []
-            for rec_idx, rec in enumerate(unique_records):
-                emb_row = id_to_row.get(rec.isic_id)
-                if emb_row is not None:
-                    matched_rec_indices.append(rec_idx)
-                    matched_emb_rows.append(emb_row)
-            valid_record_indices = np.asarray(matched_rec_indices, dtype=np.int64)
-            valid_emb_matrix = embeddings[matched_emb_rows] if matched_emb_rows else embeddings[:0]
-        elif embedding_present_mask is not None:
-            if len(embeddings) != n or len(embedding_present_mask) != n:
-                raise ValueError(
-                    f"embeddings/mask length ({len(embeddings)}/{len(embedding_present_mask)}) "
-                    f"!= unique records ({n})"
-                )
-            valid_record_indices = np.where(embedding_present_mask)[0]
-            valid_emb_matrix = embeddings[valid_record_indices]
-        else:
-            if len(embeddings) != n:
-                raise ValueError(f"embeddings length ({len(embeddings)}) != unique records ({n})")
-            valid_record_indices = np.arange(n, dtype=np.int64)
-            valid_emb_matrix = embeddings
-
-        l4_links = _level4_embedding_clusters(
+    if valid_record_indices is not None and emb_norm is not None:
+        l4_links, l4_skipped = _level4_embedding_clusters(
             uf,
             valid_record_indices,
-            valid_emb_matrix,
+            emb_norm,
             embedding_min_cosine=embedding_min_cosine,
+            max_visual_merge_size=max_visual_merge_size,
             use_gpu_if_available=use_gpu_if_available,
         )
+        skipped_percolation += l4_skipped
 
     root_to_gid: dict[int, str] = {}
     group_id_by_isic: dict[str, str] = {}
+    group_counts: Counter[str] = Counter()
     for idx, rec in enumerate(unique_records):
         root = uf.find(idx)
         if root not in root_to_gid:
             root_to_gid[root] = f"grp_{len(root_to_gid):07d}"
-        group_id_by_isic[rec.isic_id] = root_to_gid[root]
+        gid = root_to_gid[root]
+        group_id_by_isic[rec.isic_id] = gid
+        group_counts[gid] += 1
 
     audit = DedupAuditResult(
         input_count=len(records),
         unique_isic_count=n,
         num_groups=len(root_to_gid),
+        max_group_size=max(group_counts.values()) if group_counts else 0,
         level1_exact_merges=len(records) - n,
         level2_patient_lesion_links=l2_links,
         level3_phash_links=l3_links,
         level4_embedding_links=l4_links,
+        skipped_percolation_links=skipped_percolation,
         collection_overlaps=overlaps,
         group_id_by_isic=group_id_by_isic,
     )

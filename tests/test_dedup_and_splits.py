@@ -77,9 +77,19 @@ def test_four_level_dedup_and_leakage_free_splits() -> None:
         _make_rec("ISIC_008", "anonymous"),
     ]
     unique, _ = deduplicate_records(records)
-    # Build embeddings for the 8 unique records (ISIC_006 and ISIC_007 identical)
+    # Build embeddings for the 8 unique records:
+    # - ISIC_002 & ISIC_003 share pHash and have cosine ~0.92 (confirmed Level 3, < 0.95 Level 4)
+    # - ISIC_006 & ISIC_007 are identical (Level 4)
     rng = np.random.default_rng(7)
     emb = rng.normal(size=(len(unique), 32)).astype(np.float32)
+    idx2 = next(i for i, r in enumerate(unique) if r.isic_id == "ISIC_002")
+    idx3 = next(i for i, r in enumerate(unique) if r.isic_id == "ISIC_003")
+    e2 = emb[idx2] / np.linalg.norm(emb[idx2])
+    orth = emb[idx3] - np.dot(emb[idx3], e2) * e2
+    orth /= np.linalg.norm(orth)
+    emb[idx2] = e2
+    emb[idx3] = 0.92 * e2 + np.sqrt(1.0 - 0.92**2) * orth
+
     idx6 = next(i for i, r in enumerate(unique) if r.isic_id == "ISIC_006")
     idx7 = next(i for i, r in enumerate(unique) if r.isic_id == "ISIC_007")
     emb[idx7] = emb[idx6]
@@ -134,3 +144,47 @@ def test_dedup_with_shuffled_embedding_ids_and_collection_promotion() -> None:
     assert audit.level4_embedding_links == 1
     assert audit.group_id_by_isic["ISIC_A"] == audit.group_id_by_isic["ISIC_B"]
     assert audit.group_id_by_isic["ISIC_C"] != audit.group_id_by_isic["ISIC_A"]
+
+
+def test_dedup_anti_percolation_guards() -> None:
+    # 1. Identical pHash with orthogonal embeddings (< 0.90) must NOT merge
+    records_cos = [
+        _make_rec("ISIC_O1", "mskcc", phash64=123456789),
+        _make_rec("ISIC_O2", "hiba", phash64=123456789),
+    ]
+    orth_emb = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    _, audit_orth = deduplicate_records(
+        records_cos,
+        embeddings=orth_emb,
+        phash_max_hamming=2,
+        phash_confirm_cosine=0.90,
+    )
+    assert audit_orth.level3_phash_links == 0
+    assert audit_orth.group_id_by_isic["ISIC_O1"] != audit_orth.group_id_by_isic["ISIC_O2"]
+
+    # Matching embeddings (>= 0.90) DO confirm the pHash edge
+    same_emb = np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32)
+    _, audit_same = deduplicate_records(
+        records_cos,
+        embeddings=same_emb,
+        phash_max_hamming=2,
+        phash_confirm_cosine=0.90,
+    )
+    assert audit_same.level3_phash_links == 1
+
+    # 2. Degenerate unconfirmed pHash colliding across > 3 known patients is ignored
+    deg_recs = [
+        _make_rec(f"ISIC_D{i}", "vienna_queensland_milk", patient_id=f"P_{i}", phash64=999999)
+        for i in range(4)
+    ]
+    _, audit_deg = deduplicate_records(deg_recs, max_phash_bucket_patients=3)
+    assert audit_deg.level3_phash_links == 0
+
+    # 3. max_visual_merge_size caps percolation
+    cap_recs = [
+        _make_rec(f"ISIC_C{i}", "mskcc", patient_id="P1" if i < 2 else "P2", phash64=777777)
+        for i in range(4)
+    ]
+    _, audit_cap = deduplicate_records(cap_recs, max_visual_merge_size=3)
+    assert audit_cap.skipped_percolation_links >= 1
+    assert audit_cap.max_group_size == 2

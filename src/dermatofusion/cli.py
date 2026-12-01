@@ -125,13 +125,17 @@ def _cmd_audit_splits(args: argparse.Namespace) -> int:
             embeddings=emb_matrix,
             embedding_present_mask=present_mask,
             phash_max_hamming=args.phash_max_hamming,
+            phash_confirm_cosine=args.phash_confirm_cosine,
             embedding_min_cosine=args.embedding_min_cosine,
+            max_visual_merge_size=args.max_visual_merge_size,
         )
     else:
         unique_records, dedup_audit = deduplicate_records(
             records,
             phash_max_hamming=args.phash_max_hamming,
+            phash_confirm_cosine=args.phash_confirm_cosine,
             embedding_min_cosine=args.embedding_min_cosine,
+            max_visual_merge_size=args.max_visual_merge_size,
         )
 
     manifest = build_leakage_free_splits(unique_records, dedup_audit, track)
@@ -144,7 +148,10 @@ def _cmd_audit_splits(args: argparse.Namespace) -> int:
     print(
         f"Track={manifest.track_id} ({manifest.eval_protocol}): "
         f"unique={dedup_audit.unique_isic_count}, groups={dedup_audit.num_groups}, "
+        f"max_group={dedup_audit.max_group_size}, "
+        f"l3_links={dedup_audit.level3_phash_links}, "
         f"l4_links={dedup_audit.level4_embedding_links}, "
+        f"skipped_percolation={dedup_audit.skipped_percolation_links}, "
         f"quarantined={len(manifest.quarantined_cross_site_groups)}, "
         f"sha256={manifest.manifest_sha256[:12]}"
     )
@@ -374,8 +381,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_spl.add_argument("--registry", type=Path, required=True)
     p_spl.add_argument("--track", type=Path, required=True)
     p_spl.add_argument("--embeddings", type=Path, default=None)
-    p_spl.add_argument("--phash-max-hamming", type=int, default=6)
+    p_spl.add_argument("--phash-max-hamming", type=int, default=2)
+    p_spl.add_argument("--phash-confirm-cosine", type=float, default=0.90)
     p_spl.add_argument("--embedding-min-cosine", type=float, default=0.95)
+    p_spl.add_argument("--max-visual-merge-size", type=int, default=1000)
     p_spl.add_argument("--output-dir", type=Path, required=True)
     p_spl.set_defaults(func=_cmd_audit_splits)
 
