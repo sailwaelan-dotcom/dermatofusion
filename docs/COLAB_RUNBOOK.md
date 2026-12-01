@@ -8,8 +8,8 @@ Ce guide décrit pas à pas l'exécution du pipeline complet sur les ~152 944 im
 
 1. **Google Drive** : prévoir ~12–15 Go libres minimum (avec 20 To, tout l'historique `shard_cache/` et tous les backbones peuvent être conservés).
 2. **Colab Secrets** (icône clé dans la barre latérale gauche de Google Colab) :
-   - `GITHUB_TOKEN` : Fine-grained PAT GitHub en lecture seule (`Contents: Read`) sur le dépôt privé `sailwaelan-dotcom/dermatofusion`.
-   - `HF_TOKEN` : Token Hugging Face (`Read`) requis pour les modèles gatés (`dinov3_large`, `medsiglip_448`, `dermlip`).
+   - **`HF_TOKEN`** *(seul secret requis)* : Token Hugging Face (`Read`) requis pour les modèles gatés (`dinov3_large`, `medsiglip_448`, `dermlip`).
+   - *Note dépôt privé* : grâce au bundle source vérifié par SHA-256 déposé sur Drive (`MyDrive/dermatofusion/src/dermatofusion-src.tar.gz`, généré par `python scripts/package_colab_source.py --output-dir <dir>`), **aucun `GITHUB_TOKEN` n'est requis** dans Colab — le dépôt GitHub reste strictement privé (`GITHUB_TOKEN` en PAT `Contents: Read` ne sert que de repli optionnel).
 3. **Licences Hugging Face à accepter** avant le run GPU (avec le compte lié à `HF_TOKEN`) :
    - `facebook/dinov3-vitl16-pretrain-lvd1689m`
    - `google/medsiglip-448`
@@ -22,6 +22,9 @@ Ce guide décrit pas à pas l'exécution du pipeline complet sur les ~152 944 im
 
 ```text
 MyDrive/dermatofusion/
+├── src/
+│   ├── dermatofusion-src.tar.gz      # Export git archive propre (0 secret, 0 .git)
+│   └── dermatofusion-src.tar.gz.sha256
 ├── data/
 │   ├── registry.parquet              # ~152 944 enregistrements ISIC + source_collection_ids
 │   └── collection_audit.json         # Stats d'indexation & promotions anonymous -> hôpital
@@ -69,15 +72,12 @@ MyDrive/dermatofusion/
 *(Alternative mono-session : [phase0_ingest_shards_and_dedup.ipynb](../runners/colab/phase0_ingest_shards_and_dedup.ipynb) combine les deux étapes, mais consomme du temps GPU pendant `build-shards`.)*
 2. **Astuce vitesse sur L4/T4** : pour `dinov2_large_reg4`, tu peux passer `--img-size 336` dans la cellule `2a` (3× plus rapide que 518 px, avec perte minime pour la dédup Niveau 4). Sur A100, garde 518 px par défaut.
 3. Le notebook exécute dans l'ordre :
+   - Contrôle GPU (`SM >= 8.0`, alerte L4 `--img-size 336`), montage Drive et `HF_TOKEN` (`add_to_git_credential=False`).
+   - Dépaquetage vérifié par SHA-256 de `src/dermatofusion-src.tar.gz` (`filter='data'`) ou repli `GITHUB_TOKEN`.
    - `rsync -ah --ignore-existing {DRIVE_ROOT}/shards/ /content/shards/` (indispensable pour la reprise multi-VM).
    - Extraction résumable shard-par-shard + synchro Drive pour `dinov2_large_reg4`, `dinov3_large`, `medsiglip_448` et `dermlip`.
-   - `audit-splits` Niveau 4 avec `--embeddings /content/embeddings/dinov2_large_reg4` sur les 3 tracks (`research_sota`, `commercial_plus`, `commercial_osi`).
-   - `run-metadata-floor` (référence tabulaire Jour-1).
-   - `run-phase1-probes` sur :
-     - `commercial_osi` (`dinov2_large_reg4`)
-     - `commercial_plus` (`dinov3_large` + `medsiglip_448`)
-     - `research_sota` (`dinov3_large` + `medsiglip_448` + `dermlip`)
-   - Copie des splits/rapports/OOD/CBR vers Drive, `drive.flush_and_unmount()` et `runtime.unassign()`.
+   - `audit-splits` Niveau 4 avec `--embeddings /content/embeddings/dinov2_large_reg4` sur les 3 tracks (`research_sota`, `commercial_plus`, `commercial_osi`) + sauvegarde immédiate sur Drive (`{DRIVE_ROOT}/splits/`).
+   - *(Cellule 4 — CPU-bound, optionnelle sur A100 pour économiser les CU)* : `run-metadata-floor` et `run-phase1-probes` sur les 3 tracks, puis copie des rapports vers `{DRIVE_ROOT}/reports/`, `drive.flush_and_unmount()` et `runtime.unassign()`.
 
 ---
 
