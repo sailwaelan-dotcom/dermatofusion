@@ -17,6 +17,9 @@ build/
 /bundles/
 *.parquet
 *.tar
+*.tar.gz
+*.tgz
+*.zip
 *.onnx
 *.npy
 *.npz
@@ -25,9 +28,16 @@ build/
 *.ckpt
 *.safetensors
 *.bin
+*.gguf
+*.h5
+*.db
+*.sqlite*
 .env
 .env.*
 !.env.example
+*client_secret*.json
+*service_account*.json
+credentials*.json
 *.pem
 *.key
 *.sig

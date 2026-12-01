@@ -28,7 +28,7 @@ jobs:
           pip install -e ".[dev]"
       - run: ruff check src scripts tests
       - run: mypy src scripts
-      - run: bandit -r src -ll
+      - run: bandit -r src scripts -ll
 
   unit-and-coverage:
     name: Unit Tests & Coverage (>= 85%)
@@ -58,4 +58,5 @@ jobs:
           pip install -e ".[dev]"
       - run: python scripts/verify_policy_gates.py
       - run: python scripts/verify_docs_sync.py
+      - run: python scripts/verify_public_hygiene.py
       - run: pytest tests/test_provenance.py tests/test_decision_and_bundles.py tests/test_docs_sync.py -v

@@ -6,10 +6,10 @@ Ce guide décrit pas à pas l'exécution du pipeline complet sur les ~152 944 im
 
 ## 1. Prérequis (à faire une seule fois)
 
-1. **Google Drive** : prévoir ~12–15 Go libres minimum (avec 20 To, tout l'historique `shard_cache/` et tous les backbones peuvent être conservés).
+1. **Google Drive** : prévoir ~12–15 Go libres minimum (davantage pour conserver l'historique `shard_cache/` et tous les backbones).
 2. **Colab Secrets** (icône clé dans la barre latérale gauche de Google Colab) :
    - **`HF_TOKEN`** *(seul secret requis)* : Token Hugging Face (`Read`) requis pour les modèles gatés (`dinov3_large`, `medsiglip_448`, `dermlip`).
-   - *Note dépôt privé* : grâce au bundle source vérifié par SHA-256 déposé sur Drive (`MyDrive/dermatofusion/src/dermatofusion-src.tar.gz`, généré par `python scripts/package_colab_source.py --output-dir <dir>`), **aucun `GITHUB_TOKEN` n'est requis** dans Colab — le dépôt GitHub reste strictement privé (`GITHUB_TOKEN` en PAT `Contents: Read` ne sert que de repli optionnel).
+   - *Chargement du code source (3 modes)* : ① bundle source vérifié par SHA-256 sur Drive (`MyDrive/dermatofusion/src/dermatofusion-src.tar.gz` via `scripts/package_colab_source.py`, sans `GITHUB_TOKEN` même si le dépôt est privé) → ② repli `GITHUB_TOKEN` (`Contents: Read`) en en-tête HTTP éphémère → ③ `git clone` direct si le dépôt est public. **Ne jamais pousser de sorties de cellules Colab sur GitHub sans vider les outputs.**
 3. **Licences Hugging Face à accepter** avant le run GPU (avec le compte lié à `HF_TOKEN`) :
    - `facebook/dinov3-vitl16-pretrain-lvd1689m`
    - `google/medsiglip-448`
