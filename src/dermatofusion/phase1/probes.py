@@ -1,0 +1,863 @@
+"""Phase 1 Foundation Probes, paired DeLong vs MetadataOnlyBaseline, OOD, CBR & Policy Gates."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import lightgbm as lgb
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+from pydantic import BaseModel, Field
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+from dermatofusion.data.dedup import DedupAuditResult, SplitManifest
+from dermatofusion.data.isic_client import ISICRecord
+from dermatofusion.data.taxonomy import DiagnosisClass
+from dermatofusion.data.webdataset_shards import _atomic_write_text
+from dermatofusion.decision.resolver import (
+    DecisionInputs,
+    DecisionPolicy,
+    TriageZone,
+    resolve_triage_decision,
+)
+from dermatofusion.embeddings.store import (
+    EmbeddingManifest,
+    EmbeddingRecord,
+    slice_fold_embeddings,
+)
+from dermatofusion.eval.metadata_baseline import MetadataOnlyBaseline
+from dermatofusion.eval.metrics import (
+    DeLongResult,
+    GateVerdict,
+    MetricCI,
+    PolicyGateConfig,
+    bootstrap_metric_ci,
+    delong_roc_test,
+    evaluate_policy_gates,
+    partial_auc_at_min_tpr,
+    safe_auroc,
+)
+from dermatofusion.phase1.calibration import (
+    CalibrationSummary,
+    MulticlassConformalCalibrator,
+    TriageThresholdSummary,
+    apply_temperature_scaling_array,
+    evaluate_operating_point,
+    fit_temperature_scaling,
+    fit_triage_thresholds,
+    probs_to_logits,
+)
+from dermatofusion.phase1.cbr import CaseBasedRetriever, CBRMetrics
+from dermatofusion.phase1.ood import EmbeddingOODDetector, OODBenchmarkReport
+from dermatofusion.provenance import (
+    DataLicenseTier,
+    ProvenanceGuard,
+    TrackConfig,
+    WeightLicense,
+)
+
+ProbeType = Literal["logistic", "mlp", "lgbm"]
+
+
+class FoldPhase1Result(BaseModel):
+    """Out-of-fold / external-site Phase 1 evaluation metrics for one split fold."""
+
+    fold_name: str
+    holdout_site: str
+    n_train: int
+    n_test_binary: int
+    n_test_malignant: int
+    n_test_melanoma: int
+    vision_auroc_ci: MetricCI | None = None
+    vision_auprc: float | None = None
+    vision_pauc_at_80: float | None = None
+    metadata_auroc: float | None = None
+    auroc_gain_over_metadata: float | None = None
+    delong_vs_metadata: DeLongResult | None = None
+    fusion_auroc: float | None = None
+    fusion_gain_over_metadata: float | None = None
+    fusion_delong_p: float | None = None
+    vision_only_histopath_auroc: float | None = None
+    vision_only_hard_mimic_auroc: float | None = None
+    vision_only_hard_biopsy_auroc: float | None = None
+    calibration: CalibrationSummary | None = None
+    thresholds: TriageThresholdSummary | None = None
+    test_malignant_sensitivity: float | None = None
+    test_melanoma_sensitivity: float | None = None
+    test_green_specificity: float | None = None
+    test_green_npv_prevalence_13pct: float | None = None
+    conformal_coverage: float | None = None
+    conformal_mean_set_size: float | None = None
+    conformal_ambiguous_rate: float | None = None
+    ood: OODBenchmarkReport | None = None
+    cbr: CBRMetrics | None = None
+    atomic_failsafe_no_silent_green: bool = True
+    note: str | None = None
+
+
+class Phase1ProbeReport(BaseModel):
+    """Full Phase 1 Foundation Probe + OOD + CBR + Calibration report across all folds."""
+
+    track_id: str
+    eval_protocol: str
+    probe_type: str
+    backbone_keys: list[str] = Field(default_factory=list)
+    weight_licenses: list[WeightLicense] = Field(default_factory=list)
+    data_license_tiers: list[DataLicenseTier] = Field(default_factory=list)
+    redistributable_weights: bool
+    folds: list[FoldPhase1Result] = Field(default_factory=list)
+    macro_vision_auroc: float | None = None
+    macro_metadata_auroc: float | None = None
+    macro_auroc_gain_over_metadata: float | None = None
+    pooled_delong_vs_metadata: DeLongResult | None = None
+    macro_vision_only_hard_biopsy_auroc: float | None = None
+    min_calibration_temperature: float | None = None
+    policy_snapshot: dict[str, Any] = Field(default_factory=dict)
+    gate_verdict: GateVerdict | None = None
+
+
+def _build_inner_folds(
+    train_records: Sequence[EmbeddingRecord],
+    y_train: np.ndarray,
+    *,
+    group_id_by_isic: dict[str, str] | None,
+    n_splits: int,
+    seed: int,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    n_pos = int(np.sum(y_train == 1))
+    n_neg = int(np.sum(y_train == 0))
+    eff_splits = min(n_splits, n_pos, n_neg)
+    if eff_splits < 2:
+        return []
+
+    if group_id_by_isic:
+        groups = np.array(
+            [group_id_by_isic.get(r.isic_id, f"isic:{r.isic_id}") for r in train_records]
+        )
+        pos_groups = len(set(groups[y_train == 1].tolist()))
+        neg_groups = len(set(groups[y_train == 0].tolist()))
+        grp_splits = min(eff_splits, pos_groups, neg_groups)
+        if grp_splits >= 2:
+            sgkf = StratifiedGroupKFold(n_splits=grp_splits, shuffle=True, random_state=seed)
+            folds = [
+                (np.asarray(tr, dtype=np.int64), np.asarray(va, dtype=np.int64))
+                for tr, va in sgkf.split(np.zeros(len(y_train)), y_train, groups)
+            ]
+            if all(len(np.unique(y_train[tr])) >= 2 for tr, _ in folds):
+                return folds
+
+    skf = StratifiedKFold(n_splits=eff_splits, shuffle=True, random_state=seed)
+    return [
+        (np.asarray(tr, dtype=np.int64), np.asarray(va, dtype=np.int64))
+        for tr, va in skf.split(np.zeros(len(y_train)), y_train)
+    ]
+
+
+def _make_binary_estimator(
+    probe_type: ProbeType,
+    *,
+    c_val: float,
+    n_train: int,
+    seed: int,
+) -> Any:
+    if probe_type == "logistic":
+        return Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    LogisticRegression(
+                        C=c_val,
+                        class_weight="balanced",
+                        max_iter=1000,
+                        random_state=seed,
+                    ),
+                ),
+            ]
+        )
+    if probe_type == "mlp":
+        return Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    MLPClassifier(
+                        hidden_layer_sizes=(128,),
+                        alpha=1e-2,
+                        max_iter=80,
+                        early_stopping=False,
+                        random_state=seed,
+                    ),
+                ),
+            ]
+        )
+    if probe_type == "lgbm":
+        min_child = max(2, min(20, max(2, n_train // 15)))
+        return lgb.LGBMClassifier(
+            n_estimators=150,
+            learning_rate=0.05,
+            num_leaves=15,
+            min_child_samples=min_child,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            class_weight="balanced",
+            random_state=seed,
+            verbosity=-1,
+        )
+    raise ValueError(f"Unsupported probe_type: {probe_type}")
+
+
+def _compute_oof_and_fit_probe(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    inner_folds: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    probe_type: ProbeType,
+    seed: int,
+) -> tuple[np.ndarray, Any]:
+    best_c = 1.0
+    if probe_type == "logistic" and inner_folds:
+        best_auc = -1.0
+        for c_cand in (0.01, 0.1, 1.0, 10.0):
+            oof_cand = np.zeros(len(y_train), dtype=np.float64)
+            for tr_idx, va_idx in inner_folds:
+                est = _make_binary_estimator(
+                    "logistic", c_val=c_cand, n_train=len(tr_idx), seed=seed
+                )
+                est.fit(X_train[tr_idx], y_train[tr_idx])
+                oof_cand[va_idx] = est.predict_proba(X_train[va_idx])[:, 1]
+            auc = float(roc_auc_score(y_train, oof_cand))
+            if auc > best_auc:
+                best_auc = auc
+                best_c = c_cand
+
+    oof_probs = np.zeros(len(y_train), dtype=np.float64)
+    if inner_folds:
+        for tr_idx, va_idx in inner_folds:
+            est = _make_binary_estimator(
+                probe_type, c_val=best_c, n_train=len(tr_idx), seed=seed
+            )
+            est.fit(X_train[tr_idx], y_train[tr_idx])
+            oof_probs[va_idx] = est.predict_proba(X_train[va_idx])[:, 1]
+    else:
+        est = _make_binary_estimator(probe_type, c_val=best_c, n_train=len(y_train), seed=seed)
+        est.fit(X_train, y_train)
+        oof_probs = np.asarray(est.predict_proba(X_train)[:, 1], dtype=np.float64)
+
+    final_est = _make_binary_estimator(
+        probe_type, c_val=best_c, n_train=len(y_train), seed=seed
+    )
+    final_est.fit(X_train, y_train)
+    return oof_probs, final_est
+
+
+def _compute_oof_metadata(
+    train_isic_recs: Sequence[ISICRecord],
+    y_train: np.ndarray,
+    inner_folds: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    seed: int,
+) -> tuple[np.ndarray, MetadataOnlyBaseline]:
+    oof_meta = np.zeros(len(y_train), dtype=np.float64)
+    if inner_folds:
+        for tr_idx, va_idx in inner_folds:
+            tr_list = [train_isic_recs[int(i)] for i in tr_idx]
+            va_list = [train_isic_recs[int(i)] for i in va_idx]
+            base = MetadataOnlyBaseline(seed=seed).fit(tr_list, y_train[tr_idx])
+            oof_meta[va_idx] = base.predict_proba(va_list)
+    else:
+        base = MetadataOnlyBaseline(seed=seed).fit(list(train_isic_recs), y_train)
+        oof_meta = base.predict_proba(list(train_isic_recs))
+
+    final_meta = MetadataOnlyBaseline(seed=seed).fit(list(train_isic_recs), y_train)
+    return oof_meta, final_meta
+
+
+def _safe_subset_auroc(
+    y_true: np.ndarray,
+    scores: np.ndarray,
+    mask: np.ndarray,
+) -> float | None:
+    if not np.any(mask):
+        return None
+    y_sub = y_true[mask]
+    if len(np.unique(y_sub)) < 2:
+        return None
+    return round(safe_auroc(y_sub, scores[mask]), 6)
+
+
+def _audit_atomic_failsafe(
+    test_ids: Sequence[str],
+    cal_probs: np.ndarray,
+    thresholds: TriageThresholdSummary,
+    temperature: float,
+    ood_abstain_flags: np.ndarray,
+) -> bool:
+    policy = DecisionPolicy(
+        calibration_temperature=max(1.0, temperature),
+        tau_green_max=thresholds.tau_green_max,
+        tau_red_min=thresholds.tau_red_min,
+    )
+    for idx, cid in enumerate(test_ids):
+        dec = resolve_triage_decision(
+            DecisionInputs(
+                case_id=cid,
+                raw_malignancy_prob=float(cal_probs[idx]),
+                ood_abstain=bool(ood_abstain_flags[idx]),
+            ),
+            policy,
+        )
+        if dec.escalation_flags and dec.triage_zone == TriageZone.GREEN_LOW_RISK:
+            return False
+    # Explicit synthetic safety probe with ultra-low risk + offline/ood flags
+    for kw in ({"ood_abstain": True}, {"branch_offline": True}, {"non_skin_modality": True}):
+        probe_dec = resolve_triage_decision(
+            DecisionInputs(case_id="SAFE_PROBE", raw_malignancy_prob=0.01, **kw),  # type: ignore[arg-type]
+            policy,
+        )
+        if probe_dec.triage_zone == TriageZone.GREEN_LOW_RISK:
+            return False
+    return True
+
+
+def _fit_eval_conformal(
+    X_train: np.ndarray,
+    train_records: Sequence[EmbeddingRecord],
+    X_test: np.ndarray,
+    test_records: Sequence[EmbeddingRecord],
+    inner_folds: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    seed: int,
+) -> tuple[float | None, float | None, float | None]:
+    valid_tr_idx = [
+        i
+        for i, r in enumerate(train_records)
+        if r.fine_class and r.fine_class != DiagnosisClass.INDETERMINATE.value
+    ]
+    valid_te_idx = [
+        i
+        for i, r in enumerate(test_records)
+        if r.fine_class and r.fine_class != DiagnosisClass.INDETERMINATE.value
+    ]
+    if len(valid_tr_idx) < 12 or not valid_te_idx:
+        return None, None, None
+
+    y_tr_cls = [DiagnosisClass(train_records[i].fine_class) for i in valid_tr_idx]
+    counts: dict[DiagnosisClass, int] = {}
+    for c in y_tr_cls:
+        counts[c] = counts.get(c, 0) + 1
+    classes = sorted([c for c, cnt in counts.items() if cnt >= 2], key=lambda c: c.value)
+    if len(classes) < 2:
+        return None, None, None
+
+    class_set = set(classes)
+    tr_keep = [i for i in valid_tr_idx if DiagnosisClass(train_records[i].fine_class) in class_set]
+    te_keep = [i for i in valid_te_idx if DiagnosisClass(test_records[i].fine_class) in class_set]
+    if len(tr_keep) < 10 or not te_keep:
+        return None, None, None
+
+    class_to_int = {c: idx for idx, c in enumerate(classes)}
+    X_tr_m = X_train[tr_keep]
+    y_tr_m = np.array(
+        [class_to_int[DiagnosisClass(train_records[i].fine_class)] for i in tr_keep],
+        dtype=np.int64,
+    )
+    y_tr_enums = [DiagnosisClass(train_records[i].fine_class) for i in tr_keep]
+
+    min_cls_cnt = min(int(np.sum(y_tr_m == k)) for k in range(len(classes)))
+    m_splits = min(3, min_cls_cnt)
+    if m_splits < 2:
+        return None, None, None
+
+    skf = StratifiedKFold(n_splits=m_splits, shuffle=True, random_state=seed)
+    oof_probs = np.zeros((len(y_tr_m), len(classes)), dtype=np.float64)
+    for tr_i, va_i in skf.split(X_tr_m, y_tr_m):
+        clf = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", LogisticRegression(C=1.0, max_iter=500, random_state=seed)),
+            ]
+        )
+        clf.fit(X_tr_m[tr_i], y_tr_m[tr_i])
+        oof_probs[va_i] = clf.predict_proba(X_tr_m[va_i])
+
+    conf = MulticlassConformalCalibrator.fit(oof_probs, y_tr_enums, classes, alpha=0.05)
+
+    final_clf = Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(C=1.0, max_iter=500, random_state=seed)),
+        ]
+    )
+    final_clf.fit(X_tr_m, y_tr_m)
+    test_probs = final_clf.predict_proba(X_test[te_keep])
+    sets = conf.predict_sets(test_probs)
+    y_te_enums = [DiagnosisClass(test_records[i].fine_class) for i in te_keep]
+    return conf.evaluate_sets(sets, y_te_enums)
+
+
+def _save_fold_predictions(
+    path: Path,
+    test_ids: Sequence[str],
+    y_test: np.ndarray,
+    vision_cal_probs: np.ndarray,
+    meta_probs: np.ndarray,
+    fusion_probs: np.ndarray,
+    ood_scores: np.ndarray,
+    ood_abstain: np.ndarray,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.table(
+        {
+            "isic_id": pa.array(list(test_ids), type=pa.string()),
+            "y_malignant": pa.array(y_test.astype(np.int64), type=pa.int64()),
+            "vision_cal_prob": pa.array(vision_cal_probs.astype(np.float64), type=pa.float64()),
+            "metadata_prob": pa.array(meta_probs.astype(np.float64), type=pa.float64()),
+            "fusion_prob": pa.array(fusion_probs.astype(np.float64), type=pa.float64()),
+            "ood_score": pa.array(ood_scores.astype(np.float32), type=pa.float32()),
+            "ood_abstain": pa.array(ood_abstain.astype(bool), type=pa.bool_()),
+        }
+    )
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    pq.write_table(table, tmp_path, compression="zstd")
+    os.replace(tmp_path, path)
+
+
+def run_phase1_probe_evaluation(
+    records: list[ISICRecord],
+    split_manifest: SplitManifest,
+    embedding_dirs: Path | Sequence[Path],
+    track: TrackConfig,
+    *,
+    probe_type: ProbeType = "logistic",
+    dedup_audit: DedupAuditResult | None = None,
+    ood_embedding_dirs: Path | Sequence[Path] | None = None,
+    policy: PolicyGateConfig | None = None,
+    n_bootstrap: int = 500,
+    inner_folds: int = 3,
+    cbr_top_k: int = 5,
+    seed: int = 42,
+    artifacts_dir: Path | None = None,
+) -> Phase1ProbeReport:
+    """Run Phase 1 Foundation Probes, DeLong vs Metadata Floor, OOD, CBR & Calibration."""
+    dirs = [embedding_dirs] if isinstance(embedding_dirs, Path) else list(embedding_dirs)
+    manifests = [
+        EmbeddingManifest.model_validate_json(
+            (d / "embedding_manifest.json").read_text(encoding="utf-8")
+        )
+        for d in dirs
+    ]
+    backbone_keys = [m.backbone_key for m in manifests]
+    weight_licenses = [m.weight_license for m in manifests]
+
+    # Provenance check on backbones + eligible records before running any fold
+    allowed_tiers = set(track.allowed_data_tiers)
+    records_by_id = {r.isic_id: r for r in records}
+    eligible_tiers = {r.license_tier for r in records if r.license_tier in allowed_tiers}
+    prov = ProvenanceGuard.validate(
+        track,
+        data_tiers=eligible_tiers,
+        cbr_tiers=eligible_tiers,
+        ood_tiers=eligible_tiers,
+        calibration_tiers=eligible_tiers,
+        weight_licenses=weight_licenses,
+        strict=True,
+    )
+
+    ext_ood_matrix: np.ndarray | None = None
+    if ood_embedding_dirs is not None:
+        ood_dirs = (
+            [ood_embedding_dirs]
+            if isinstance(ood_embedding_dirs, Path)
+            else list(ood_embedding_dirs)
+        )
+        # Validate weight licenses of external OOD embedding stores too
+        for od in ood_dirs:
+            om = EmbeddingManifest.model_validate_json(
+                (od / "embedding_manifest.json").read_text(encoding="utf-8")
+            )
+            ProvenanceGuard.validate(track, weight_licenses=[om.weight_license], strict=True)
+        # Load all rows from first OOD store and align others to it
+        from dermatofusion.embeddings.store import (
+            load_embedding_store,
+            load_multi_backbone_embeddings,
+        )
+
+        primary_ood = load_embedding_store(ood_dirs[0], track=track, enforce_data_tiers=True)
+        if len(ood_dirs) == 1:
+            ext_ood_matrix = np.asarray(primary_ood.embeddings, dtype=np.float32)
+        else:
+            mat, mask = load_multi_backbone_embeddings(
+                ood_dirs, primary_ood.isic_ids, track=track, enforce_data_tiers=True
+            )
+            ext_ood_matrix = mat[mask]
+
+    group_map = dedup_audit.group_id_by_isic if dedup_audit is not None else None
+    fold_results: list[FoldPhase1Result] = []
+    pooled_y: list[np.ndarray] = []
+    pooled_vis: list[np.ndarray] = []
+    pooled_meta: list[np.ndarray] = []
+    all_seen_data_tiers: set[DataLicenseTier] = set()
+
+    for fold in split_manifest.folds:
+        sliced = slice_fold_embeddings(dirs, fold, track=track, unnormalize=False)
+        tr_mask = [
+            i
+            for i, r in enumerate(sliced.train_records)
+            if r.binary_malignant is not None and r.isic_id in records_by_id
+        ]
+        te_mask = [
+            i
+            for i, r in enumerate(sliced.test_records)
+            if r.binary_malignant is not None and r.isic_id in records_by_id
+        ]
+
+        tr_recs = [sliced.train_records[i] for i in tr_mask]
+        te_recs = [sliced.test_records[i] for i in te_mask]
+        tr_isic_recs = [records_by_id[r.isic_id] for r in tr_recs]
+        te_isic_recs = [records_by_id[r.isic_id] for r in te_recs]
+
+        y_train = np.array([1 if r.binary_malignant else 0 for r in tr_recs], dtype=np.int64)
+        y_test = np.array([1 if r.binary_malignant else 0 for r in te_recs], dtype=np.int64)
+        n_test_mal = int(np.sum(y_test == 1))
+        n_test_ben = int(np.sum(y_test == 0))
+        n_test_mel = int(sum(1 for r in te_recs if r.is_melanoma))
+
+        if (
+            len(tr_recs) < 4
+            or len(np.unique(y_train)) < 2
+            or n_test_mal == 0
+            or n_test_ben == 0
+        ):
+            fold_results.append(
+                FoldPhase1Result(
+                    fold_name=fold.fold_name,
+                    holdout_site=fold.holdout_site,
+                    n_train=len(tr_recs),
+                    n_test_binary=len(te_recs),
+                    n_test_malignant=n_test_mal,
+                    n_test_melanoma=n_test_mel,
+                    note="skipped_insufficient_class_support",
+                )
+            )
+            continue
+
+        for r in tr_recs + te_recs:
+            all_seen_data_tiers.add(r.license_tier)
+
+        X_train = sliced.X_train[tr_mask]
+        X_test = sliced.X_test[te_mask]
+
+        inner = _build_inner_folds(
+            tr_recs, y_train, group_id_by_isic=group_map, n_splits=inner_folds, seed=seed
+        )
+        oof_vis_raw, vis_est = _compute_oof_and_fit_probe(
+            X_train, y_train, inner, probe_type=probe_type, seed=seed
+        )
+        oof_meta_probs, meta_est = _compute_oof_metadata(
+            tr_isic_recs, y_train, inner, seed=seed
+        )
+
+        # Calibration (T >= 1.0) & Thresholds strictly on train OOF
+        cal_summary = fit_temperature_scaling(oof_vis_raw, y_train)
+        oof_vis_cal = apply_temperature_scaling_array(oof_vis_raw, cal_summary.temperature)
+        y_train_mel = np.array([r.is_melanoma for r in tr_recs], dtype=bool)
+        thr_summary = fit_triage_thresholds(oof_vis_cal, y_train.astype(bool), y_train_mel)
+
+        # Late-fusion logistic model on OOF (vision_logit, meta_logit)
+        X_fus_tr = np.column_stack(
+            [probs_to_logits(oof_vis_cal), probs_to_logits(oof_meta_probs)]
+        )
+        fusion_clf = LogisticRegression(random_state=seed, max_iter=500).fit(X_fus_tr, y_train)
+
+        # Holdout test scoring
+        test_vis_raw = np.asarray(vis_est.predict_proba(X_test)[:, 1], dtype=np.float64)
+        test_vis_cal = apply_temperature_scaling_array(test_vis_raw, cal_summary.temperature)
+        test_meta_probs = meta_est.predict_proba(te_isic_recs)
+        X_fus_te = np.column_stack(
+            [probs_to_logits(test_vis_cal), probs_to_logits(test_meta_probs)]
+        )
+        test_fusion_probs = np.asarray(fusion_clf.predict_proba(X_fus_te)[:, 1], dtype=np.float64)
+
+        vis_ci = bootstrap_metric_ci(
+            y_test, test_vis_cal, safe_auroc, n_bootstrap=n_bootstrap, seed=seed
+        )
+        vis_auprc = round(float(average_precision_score(y_test, test_vis_cal)), 6)
+        vis_pauc = round(partial_auc_at_min_tpr(y_test, test_vis_cal, min_tpr=0.80), 6)
+        delong_res = delong_roc_test(y_test, test_vis_cal, test_meta_probs)
+        delong_fus = delong_roc_test(y_test, test_fusion_probs, test_meta_probs)
+
+        hist_mask = np.array(
+            [(r.diagnosis_confirm_type or "").strip().lower() == "histopathology" for r in te_recs],
+            dtype=bool,
+        )
+        mimic_mask = np.array(
+            [bool(r.binary_malignant) or r.is_hard_benign_mimic for r in te_recs],
+            dtype=bool,
+        )
+        hist_auroc = _safe_subset_auroc(y_test, test_vis_cal, hist_mask)
+        mimic_auroc = _safe_subset_auroc(y_test, test_vis_cal, mimic_mask)
+        hard_biopsy_auroc = mimic_auroc if mimic_auroc is not None else hist_auroc
+
+        y_test_mel = np.array([r.is_melanoma for r in te_recs], dtype=bool)
+        op_test = evaluate_operating_point(
+            test_vis_cal, y_test.astype(bool), y_test_mel, thr_summary.tau_green_max
+        )
+
+        conf_cov, conf_size, conf_amb = _fit_eval_conformal(
+            X_train, tr_recs, X_test, te_recs, inner, seed=seed
+        )
+
+        # Provenance-enforced OOD & CBR on train embeddings
+        ood_det = EmbeddingOODDetector.fit(
+            X_train,
+            license_tiers=[r.license_tier for r in tr_recs],
+            weight_licenses=weight_licenses,
+            backbone_keys=backbone_keys,
+            track=track,
+            seed=seed,
+        )
+        ood_report = ood_det.evaluate(X_test, ood_embeddings=ext_ood_matrix)
+        test_ood_scores = ood_det.score(X_test)
+        test_ood_abstain = test_ood_scores >= ood_det.meta.threshold
+
+        cbr = CaseBasedRetriever.fit(
+            X_train,
+            tr_recs,
+            weight_licenses=weight_licenses,
+            backbone_keys=backbone_keys,
+            track=track,
+        )
+        cbr_metrics = cbr.evaluate(X_test, te_recs, top_k=cbr_top_k)
+
+        failsafe_ok = _audit_atomic_failsafe(
+            [r.isic_id for r in te_recs],
+            test_vis_cal,
+            thr_summary,
+            cal_summary.temperature,
+            test_ood_abstain,
+        )
+
+        if artifacts_dir is not None:
+            _save_fold_predictions(
+                artifacts_dir / f"fold_{fold.holdout_site}_predictions.parquet",
+                [r.isic_id for r in te_recs],
+                y_test,
+                test_vis_cal,
+                test_meta_probs,
+                test_fusion_probs,
+                test_ood_scores,
+                test_ood_abstain,
+            )
+            ood_det.save(artifacts_dir / f"fold_{fold.holdout_site}_ood")
+            cbr.save(artifacts_dir / f"fold_{fold.holdout_site}_cbr")
+
+        pooled_y.append(y_test)
+        pooled_vis.append(test_vis_cal)
+        pooled_meta.append(test_meta_probs)
+
+        fold_results.append(
+            FoldPhase1Result(
+                fold_name=fold.fold_name,
+                holdout_site=fold.holdout_site,
+                n_train=len(tr_recs),
+                n_test_binary=len(te_recs),
+                n_test_malignant=n_test_mal,
+                n_test_melanoma=n_test_mel,
+                vision_auroc_ci=vis_ci,
+                vision_auprc=vis_auprc,
+                vision_pauc_at_80=vis_pauc,
+                metadata_auroc=round(delong_res.auc_b, 6),
+                auroc_gain_over_metadata=round(delong_res.diff, 6),
+                delong_vs_metadata=delong_res,
+                fusion_auroc=round(delong_fus.auc_a, 6),
+                fusion_gain_over_metadata=round(delong_fus.diff, 6),
+                fusion_delong_p=round(delong_fus.p_value, 8),
+                vision_only_histopath_auroc=hist_auroc,
+                vision_only_hard_mimic_auroc=mimic_auroc,
+                vision_only_hard_biopsy_auroc=hard_biopsy_auroc,
+                calibration=cal_summary,
+                thresholds=thr_summary,
+                test_malignant_sensitivity=op_test["malignant_sensitivity"],
+                test_melanoma_sensitivity=op_test["melanoma_sensitivity"],
+                test_green_specificity=op_test["green_specificity"],
+                test_green_npv_prevalence_13pct=op_test["green_npv_prevalence_13pct"],
+                conformal_coverage=conf_cov,
+                conformal_mean_set_size=conf_size,
+                conformal_ambiguous_rate=conf_amb,
+                ood=ood_report,
+                cbr=cbr_metrics,
+                atomic_failsafe_no_silent_green=failsafe_ok,
+            )
+        )
+
+    valid_folds = [f for f in fold_results if f.vision_auroc_ci is not None]
+    vis_aucs = [f.vision_auroc_ci.value for f in valid_folds if f.vision_auroc_ci]
+    macro_vis = round(float(np.mean(vis_aucs)), 6) if vis_aucs else None
+    meta_aucs = [f.metadata_auroc for f in valid_folds if f.metadata_auroc is not None]
+    macro_meta = round(float(np.mean(meta_aucs)), 6) if meta_aucs else None
+    macro_gain = (
+        round(macro_vis - macro_meta, 6)
+        if macro_vis is not None and macro_meta is not None
+        else None
+    )
+
+    hard_vals = [
+        f.vision_only_hard_biopsy_auroc
+        for f in valid_folds
+        if f.vision_only_hard_biopsy_auroc is not None
+    ]
+    macro_hard = round(float(np.mean(hard_vals)), 6) if hard_vals else None
+    temps = [f.calibration.temperature for f in valid_folds if f.calibration is not None]
+    min_temp = round(float(min(temps)), 6) if temps else None
+
+    pooled_delong: DeLongResult | None = None
+    if pooled_y:
+        py = np.concatenate(pooled_y)
+        pv = np.concatenate(pooled_vis)
+        pm = np.concatenate(pooled_meta)
+        if len(np.unique(py)) >= 2:
+            pooled_delong = delong_roc_test(py, pv, pm)
+
+    # Build Policy-as-Code snapshot from worst/macro clinical metrics across valid folds
+    mal_sens_vals = [
+        f.test_malignant_sensitivity
+        for f in valid_folds
+        if f.test_malignant_sensitivity is not None
+    ]
+    mel_sens_vals = [
+        f.test_melanoma_sensitivity for f in valid_folds if f.test_melanoma_sensitivity is not None
+    ]
+    npv_vals = [
+        f.test_green_npv_prevalence_13pct
+        for f in valid_folds
+        if f.test_green_npv_prevalence_13pct is not None
+    ]
+    spec_vals = [
+        f.test_green_specificity for f in valid_folds if f.test_green_specificity is not None
+    ]
+    ood_abs_vals = [
+        f.ood.ood_abstention_rate
+        for f in valid_folds
+        if f.ood is not None and f.ood.ood_abstention_rate is not None
+    ]
+
+    snapshot: dict[str, Any] = {
+        "track_id": track.track_id.value,
+        "auroc_gain_over_metadata": (
+            macro_gain if macro_gain is not None else -1.0
+        ),
+        "delong_p_value": (
+            pooled_delong.p_value if pooled_delong is not None else 1.0
+        ),
+        "vision_only_hard_biopsy_auroc": (
+            macro_hard if macro_hard is not None else (macro_vis or 0.0)
+        ),
+        "malignant_sensitivity": min(mal_sens_vals) if mal_sens_vals else 0.0,
+        "melanoma_sensitivity": min(mel_sens_vals) if mel_sens_vals else 0.0,
+        "green_npv_prevalence_13pct": min(npv_vals) if npv_vals else 0.0,
+        "green_specificity": min(spec_vals) if spec_vals else 0.0,
+        "ood_non_skin_abstention_rate": min(ood_abs_vals) if ood_abs_vals else 0.0,
+        "calibration_temperature": min_temp if min_temp is not None else 0.0,
+        "onnx_parity_max_abs_diff": 0.0,  # Phase 1 runs on frozen embeddings (no ONNX export yet)
+        "commercial_license_taint_count": 0,
+        "atomic_failsafe_no_silent_green": all(
+            f.atomic_failsafe_no_silent_green for f in valid_folds
+        )
+        and bool(valid_folds),
+    }
+    verdict = evaluate_policy_gates(snapshot, policy) if policy is not None else None
+
+    return Phase1ProbeReport(
+        track_id=track.track_id.value,
+        eval_protocol=track.eval_protocol,
+        probe_type=probe_type,
+        backbone_keys=backbone_keys,
+        weight_licenses=weight_licenses,
+        data_license_tiers=sorted(all_seen_data_tiers, key=lambda t: t.value),
+        redistributable_weights=prov.redistributable_weights,
+        folds=fold_results,
+        macro_vision_auroc=macro_vis,
+        macro_metadata_auroc=macro_meta,
+        macro_auroc_gain_over_metadata=macro_gain,
+        pooled_delong_vs_metadata=pooled_delong,
+        macro_vision_only_hard_biopsy_auroc=macro_hard,
+        min_calibration_temperature=min_temp,
+        policy_snapshot=snapshot,
+        gate_verdict=verdict,
+    )
+
+
+def save_phase1_probe_report(report: Phase1ProbeReport, output_dir: Path) -> None:
+    """Write Phase 1 probe evaluation JSON and Markdown summary reports."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(
+        output_dir / "phase1_probe_report.json",
+        report.model_dump_json(indent=2),
+    )
+
+    lines = [
+        f"# Phase 1 Foundation Probe Report ({report.track_id} / {report.eval_protocol})",
+        "",
+        f"- **Probe**: `{report.probe_type}`",
+        f"- **Backbones**: `{', '.join(report.backbone_keys)}`",
+        f"- **Redistributable weights**: `{report.redistributable_weights}`",
+        f"- **Macro Vision AUROC**: `{report.macro_vision_auroc}` | "
+        f"**Macro Metadata AUROC**: `{report.macro_metadata_auroc}` | "
+        f"**Gain**: `{report.macro_auroc_gain_over_metadata}`",
+        "",
+        "| Holdout Site | n_test (mal) | Vision AUROC (95% CI) | Meta AUROC | "
+        "Gain (DeLong p) | Hard-Biopsy | Sens/Spec/NPV@13% | CBR Top-1 / AUROC |",
+        "|---|---:|---|---:|---|---:|---|---|",
+    ]
+    for f in report.folds:
+        if f.vision_auroc_ci is None:
+            lines.append(
+                f"| {f.holdout_site} | {f.n_test_binary} ({f.n_test_malignant}) | "
+                f"N/A | N/A | N/A | N/A | N/A | {f.note} |"
+            )
+            continue
+        ci = f.vision_auroc_ci
+        dp = f.delong_vs_metadata.p_value if f.delong_vs_metadata else 1.0
+        hb = f"{f.vision_only_hard_biopsy_auroc:.4f}" if f.vision_only_hard_biopsy_auroc else "N/A"
+        op_str = (
+            f"{f.test_malignant_sensitivity:.1%} / {f.test_green_specificity:.1%} / "
+            f"{f.test_green_npv_prevalence_13pct:.1%}"
+            if f.test_malignant_sensitivity is not None
+            and f.test_green_specificity is not None
+            and f.test_green_npv_prevalence_13pct is not None
+            else "N/A"
+        )
+        cbr_str = (
+            f"{f.cbr.top1_binary_accuracy:.1%} / {f.cbr.knn_malignancy_auroc:.4f}"
+            if f.cbr
+            and f.cbr.top1_binary_accuracy is not None
+            and f.cbr.knn_malignancy_auroc is not None
+            else "N/A"
+        )
+        lines.append(
+            f"| {f.holdout_site} | {f.n_test_binary} ({f.n_test_malignant}) | "
+            f"{ci.value:.4f} [{ci.ci95_low:.4f}, {ci.ci95_high:.4f}] | "
+            f"{f.metadata_auroc:.4f} | {f.auroc_gain_over_metadata:+.4f} (p={dp:.2e}) | "
+            f"{hb} | {op_str} | {cbr_str} |"
+        )
+
+    if report.gate_verdict is not None:
+        lines.extend(
+            [
+                "",
+                f"## Policy Gate Verdict: `{report.gate_verdict.decision}`",
+                f"- Failed checks: `{report.gate_verdict.failed_checks or 'none'}`",
+            ]
+        )
+
+    _atomic_write_text(output_dir / "phase1_probe_report.md", "\n".join(lines) + "\n")

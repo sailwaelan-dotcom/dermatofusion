@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import time
-from collections.abc import Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,45 @@ from pydantic import BaseModel, Field
 from dermatofusion.data.hospitals import canonicalize_hospital
 from dermatofusion.data.taxonomy import DiagnosisClass, map_isic_taxonomy
 from dermatofusion.provenance import DataLicenseTier, classify_isic_license
+
+KEY_ISIC_COLLECTIONS: dict[int, str] = {
+    # Single-site / hospital-defining & special cohorts
+    163: "MSKCC Consecutive biopsies across year 2020_cohort",
+    175: "HIBA Skin Lesions",
+    176: "Hospital Italiano de Buenos Aires Skin Lesions",
+    212: "HAM10000",
+    215: "Sydney Newly-acquired and longer-existing melanoma and nevi",
+    216: "Consecutive biopsies for melanoma across year 2020",
+    218: "PROVe-AI",
+    249: "BCN20000",
+    251: "Hospital Italiano de Buenos Aires - Skin Lesions Images (2019-2022)",
+    286: "MSK-5",
+    287: "MSK-4",
+    288: "MSK-3",
+    289: "MSK-1",
+    290: "MSK-2",
+    328: "Repeated Dermoscopic Images of Melanocytic Lesions (Basel)",
+    399: "DERM12345",
+    410: "BRAAFF-Annotated Acral Lesions Dataset (BALD)",
+    413: "MSKCC Skin Tone Labeling Dataset",
+    424: "MILK10k Benchmark",
+    425: "MILK10k",
+    485: "MEL-SELF - Dermoscopic",
+    534: "Clonal Seborrheic Keratoses (Pontificia Universidad Catolica de Chile)",
+    # Multi-site benchmarks, challenges & major cohorts (for overlap auditing & slicing only)
+    65: "Challenge 2019: Training",
+    66: "Challenge 2018: Task 3: Training",
+    67: "Challenge 2018: Task 3: Test",
+    68: "Challenge 2020: Test",
+    70: "Challenge 2020: Training",
+    72: "Challenge 2019: Test",
+    291: "UDA-2",
+    292: "UDA-1",
+    293: "SONIC",
+    294: "Melanoma and Nevus Dermoscopy Images with Confirmed Histopathological Diagnosis",
+    571: "Sequential Dermoscopy",
+}
+DEFAULT_KEY_COLLECTION_IDS: tuple[int, ...] = tuple(sorted(KEY_ISIC_COLLECTIONS))
 
 
 class ISICRecord(BaseModel):
@@ -157,11 +199,14 @@ class ISICArchiveClient:
         self,
         base_url: str = "https://api.isic-archive.com/api/v2",
         timeout: float = 30.0,
-        max_retries: int = 3,
+        max_retries: int = 5,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
-        self._client = httpx.Client(timeout=timeout)
+        self._client = httpx.Client(
+            timeout=timeout,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
 
     def __enter__(self) -> ISICArchiveClient:
         return self
@@ -178,14 +223,102 @@ class ISICArchiveClient:
             try:
                 response = self._client.get(url, params=params)
                 if response.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(1.5 * (attempt + 1))
+                    retry_after = response.headers.get("Retry-After")
+                    delay = min(30.0, 1.5 * (2**attempt))
+                    if retry_after:
+                        try:
+                            delay = min(30.0, max(0.05, float(retry_after)))
+                        except ValueError:
+                            pass
+                    time.sleep(delay)
                     continue
                 response.raise_for_status()
                 return dict(response.json())
             except httpx.HTTPError as exc:
                 last_exc = exc
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(min(30.0, 1.0 * (2**attempt)))
         raise RuntimeError(f"ISIC API request failed after {self.max_retries} attempts: {last_exc}")
+
+    def list_public_collections(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return all public collections from ISIC Archive v2."""
+        collections: list[dict[str, Any]] = []
+        next_url: str | None = f"{self.base_url}/collections/"
+        params: dict[str, Any] | None = {"limit": limit}
+        while next_url:
+            payload = self._get_json(next_url, params=params)
+            params = None
+            collections.extend(payload.get("results", []))
+            next_url = payload.get("next")
+        return collections
+
+    def iter_collection_isic_ids(
+        self,
+        collection_id: int,
+        *,
+        query: str | None = "image_type:dermoscopic",
+        limit: int = 100,
+        max_items: int | None = None,
+    ) -> Iterator[str]:
+        """Yield isic_ids belonging to one ISIC collection via cursor pagination."""
+        yielded = 0
+        next_url: str | None = f"{self.base_url}/images/search/"
+        first_params: dict[str, Any] = {"limit": limit, "collections": str(collection_id)}
+        if query:
+            first_params["query"] = query
+        params: dict[str, Any] | None = first_params
+
+        while next_url:
+            payload = self._get_json(next_url, params=params)
+            params = None
+            for item in payload.get("results", []):
+                isic_id = item.get("isic_id")
+                if not isic_id:
+                    continue
+                yield str(isic_id)
+                yielded += 1
+                if max_items is not None and yielded >= max_items:
+                    return
+            next_url = payload.get("next")
+
+    def fetch_collection_index(
+        self,
+        collection_ids: Sequence[int],
+        *,
+        query: str | None = "image_type:dermoscopic",
+        limit: int = 100,
+        max_workers: int = 6,
+        progress_callback: Callable[[int, int, int], None] | None = None,
+    ) -> dict[str, list[int]]:
+        """Build an isic_id -> sorted[collection_id] index across target collections."""
+        unique_colls = sorted({int(c) for c in collection_ids})
+        if not unique_colls:
+            return {}
+
+        index: dict[str, set[int]] = defaultdict(set)
+        total = len(unique_colls)
+
+        def _fetch_one(cid: int) -> tuple[int, list[str]]:
+            return cid, list(self.iter_collection_isic_ids(cid, query=query, limit=limit))
+
+        if max_workers <= 1 or total == 1:
+            for done_idx, cid in enumerate(unique_colls, start=1):
+                _, isic_ids = _fetch_one(cid)
+                for iid in isic_ids:
+                    index[iid].add(cid)
+                if progress_callback is not None:
+                    progress_callback(cid, len(isic_ids), done_idx)
+        else:
+            workers = min(max_workers, total)
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(_fetch_one, cid): cid for cid in unique_colls}
+                for done_idx, fut in enumerate(as_completed(futures), start=1):
+                    cid, isic_ids = fut.result()
+                    for iid in isic_ids:
+                        index[iid].add(cid)
+                    if progress_callback is not None:
+                        progress_callback(cid, len(isic_ids), done_idx)
+
+        return {iid: sorted(cids) for iid, cids in sorted(index.items())}
 
     def iter_images(
         self,
@@ -261,12 +394,74 @@ _PARQUET_SCHEMA = pa.schema(
 )
 
 
+class CollectionEnrichmentStats(BaseModel):
+    """Audit summary of collection ID indexing and anonymous-to-hospital promotion."""
+
+    total_records: int
+    records_with_collections: int
+    anonymous_promoted_total: int
+    anonymous_promoted_by_hospital: dict[str, int] = Field(default_factory=dict)
+    per_collection_matched_counts: dict[str, int] = Field(default_factory=dict)
+
+
+def enrich_records_with_collections(
+    records: list[ISICRecord],
+    collection_index: Mapping[str, Sequence[int]],
+) -> tuple[list[ISICRecord], CollectionEnrichmentStats]:
+    """Merge collection memberships into records and re-canonicalize anonymous sites."""
+    updated: list[ISICRecord] = []
+    promoted_by_hosp: Counter[str] = Counter()
+    per_coll_counts: Counter[str] = Counter()
+    with_collections = 0
+
+    for rec in records:
+        extra = collection_index.get(rec.isic_id, ())
+        merged_colls = sorted(set(rec.source_collection_ids) | {int(c) for c in extra})
+        if merged_colls:
+            with_collections += 1
+            for cid in merged_colls:
+                per_coll_counts[str(cid)] += 1
+
+        hospital_info = canonicalize_hospital(
+            rec.attribution,
+            source_collection_ids=merged_colls,
+        )
+        if rec.hospital_cluster == "anonymous" and hospital_info.cluster != "anonymous":
+            promoted_by_hosp[hospital_info.cluster] += 1
+
+        if (
+            merged_colls != rec.source_collection_ids
+            or hospital_info.cluster != rec.hospital_cluster
+        ):
+            updated.append(
+                rec.model_copy(
+                    update={
+                        "source_collection_ids": merged_colls,
+                        "hospital_cluster": hospital_info.cluster,
+                    }
+                )
+            )
+        else:
+            updated.append(rec)
+
+    stats = CollectionEnrichmentStats(
+        total_records=len(updated),
+        records_with_collections=with_collections,
+        anonymous_promoted_total=sum(promoted_by_hosp.values()),
+        anonymous_promoted_by_hospital=dict(sorted(promoted_by_hosp.items())),
+        per_collection_matched_counts=dict(sorted(per_coll_counts.items())),
+    )
+    return updated, stats
+
+
 def records_to_parquet(records: list[ISICRecord], path: Path) -> None:
-    """Serialize ISICRecords to a Parquet file with a fixed schema."""
+    """Serialize ISICRecords atomically to a Parquet file with a fixed schema."""
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = [r.model_dump(mode="json") for r in records]
     table = pa.Table.from_pylist(rows, schema=_PARQUET_SCHEMA)
-    pq.write_table(table, path, compression="zstd")
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    pq.write_table(table, tmp_path, compression="zstd")
+    os.replace(tmp_path, path)
 
 
 def parquet_to_records(path: Path) -> list[ISICRecord]:

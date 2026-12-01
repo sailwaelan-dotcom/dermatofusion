@@ -19,7 +19,10 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
 ```
 
-## Colab + Google Drive WebDataset Workflow
+## Colab + Google Drive WebDataset & Phase 1 Embeddings Workflow
 
-1. Google Drive stores sequential `512x512` WebDataset `.tar` shards (`~100 MB/shard`) and Parquet registries — never train on individual JPEGs over Drive FUSE.
-2. Each Colab worker (`runners/colab/phase0_ingest_shards_and_dedup.ipynb`) copies shards to local NVMe (`/content/`), runs CLI commands, and syncs locked manifests and checkpoints back to Drive.
+1. **Key Collection Indexing (`ingest-isic`)**: `dermatofusion ingest-isic --query 'image_type:dermoscopic' --index-collections key` indexes key ISIC Archive v2 collections (`source_collection_ids`) and promotes anonymous site-specific cohorts (e.g. `MSK-1..5`) to their canonical `hospital_cluster`.
+2. **Parallel Resumable Shards (`build-shards`)**: Google Drive stores sequential `512x512` WebDataset `.tar` shards (`~100 MB/shard`) and Parquet registries — never train on individual JPEGs over Drive FUSE. `dermatofusion build-shards --workers 24 --resume --sync-dir <DRIVE>/shards` downloads/resizes in parallel on local NVMe and atomically syncs each completed shard + manifest to Drive.
+3. **Phase 1 Multi-Backbone Embeddings (`extract-embeddings`)**: Extracts L2-normalized embeddings (`dinov2_large_reg4`, `dinov3_large`, `medsiglip_448`, `dermlip`, `panderm_large`) shard-by-shard with Drive sync and `pre_norm_l2` preservation, feeding Level-4 dedup (`audit-splits --embeddings`), Foundation Probes, OOD, and CBR.
+4. **Phase 1 Foundation Probes, OOD, CBR & Calibration (`run-phase1-probes`)**: Trains out-of-fold probes (`logistic`, `mlp`, `lgbm`), fits `T >= 1.0` calibration & conformal sets, evaluates paired DeLong vs `MetadataOnlyBaseline`, builds provenance-safe OOD + CBR indexes, and checks Policy-as-Code gates.
+5. **Two-Stage Colab Launchers**: Run `runners/colab/phase0_cpu_ingest_and_shards.ipynb` on a **CPU** runtime first, then `runners/colab/phase1_gpu_embeddings_and_probes.ipynb` on a **GPU (L4/A100)** runtime; both sync shard-by-shard to Drive and call `runtime.unassign()` on completion.

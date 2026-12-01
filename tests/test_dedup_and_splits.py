@@ -105,3 +105,32 @@ def test_four_level_dedup_and_leakage_free_splits() -> None:
             assert "ISIC_002" in fold.test_isic_ids and "ISIC_003" in fold.test_isic_ids
         else:
             assert "ISIC_002" in fold.train_isic_ids and "ISIC_003" in fold.train_isic_ids
+
+
+def test_dedup_with_shuffled_embedding_ids_and_collection_promotion() -> None:
+    records = [
+        _make_rec("ISIC_A", "anonymous", source_collection_ids=[65]),
+        _make_rec("ISIC_A", "anonymous", source_collection_ids=[290]),  # MSK-2 -> mskcc
+        _make_rec("ISIC_B", "mskcc"),
+        _make_rec("ISIC_C", "anonymous"),
+    ]
+    # Shuffled embedding IDs with missing ISIC_C
+    emb = np.array(
+        [
+            [1.0, 0.0, 0.0],  # ISIC_B
+            [1.0, 0.0, 0.0],  # ISIC_A
+        ],
+        dtype=np.float32,
+    )
+    unique, audit = deduplicate_records(
+        records,
+        embeddings=emb,
+        embedding_isic_ids=["ISIC_B", "ISIC_A"],
+        embedding_min_cosine=0.95,
+    )
+    by_id = {r.isic_id: r for r in unique}
+    assert by_id["ISIC_A"].hospital_cluster == "mskcc"
+    assert by_id["ISIC_A"].source_collection_ids == [65, 290]
+    assert audit.level4_embedding_links == 1
+    assert audit.group_id_by_isic["ISIC_A"] == audit.group_id_by_isic["ISIC_B"]
+    assert audit.group_id_by_isic["ISIC_C"] != audit.group_id_by_isic["ISIC_A"]

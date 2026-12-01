@@ -1,10 +1,12 @@
-"""4-level deduplication (isic_id, patient/lesion, pHash64, embedding cosine) and leakage-free splits."""
+"""4-level dedup (isic_id, patient/lesion, pHash64, embedding cosine) and leakage-free splits."""
 
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from itertools import combinations
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from scipy.fft import dctn
 from dermatofusion.data.hospitals import (
     COMMERCIAL_THREE_SITES,
     NAMED_LOHO_FIVE_CLUSTERS,
+    canonicalize_hospital,
 )
 from dermatofusion.data.isic_client import ISICRecord
 from dermatofusion.provenance import TrackConfig
@@ -94,6 +97,11 @@ def merge_exact_isic_ids(records: list[ISICRecord]) -> tuple[list[ISICRecord], d
         primary = named[0] if named else items[0]
         data = primary.model_dump()
         data["source_collection_ids"] = colls
+        if data.get("hospital_cluster") == "anonymous" and colls:
+            data["hospital_cluster"] = canonicalize_hospital(
+                data.get("attribution"),
+                source_collection_ids=colls,
+            ).cluster
         for other in items:
             if other is primary:
                 continue
@@ -129,12 +137,75 @@ class DedupAuditResult(BaseModel):
     group_id_by_isic: dict[str, str] = Field(default_factory=dict)
 
 
+def _level4_embedding_clusters(
+    uf: UnionFind,
+    valid_record_indices: np.ndarray,
+    emb_matrix: np.ndarray,
+    *,
+    embedding_min_cosine: float,
+    use_gpu_if_available: bool,
+) -> int:
+    m = len(valid_record_indices)
+    if m <= 1:
+        return 0
+
+    emb = np.asarray(emb_matrix, dtype=np.float32)
+    norms = np.linalg.norm(emb, axis=1, keepdims=True)
+    norms = np.maximum(norms, 1e-12)
+    emb_norm = emb / norms
+
+    l4_links = 0
+    block = 512
+
+    torch_mod = None
+    if use_gpu_if_available and m >= 2048:
+        try:
+            cand = importlib.import_module("torch")
+            if cand.cuda.is_available():
+                torch_mod = cand
+        except ImportError:
+            torch_mod = None
+
+    if torch_mod is not None:
+        emb_t = torch_mod.from_numpy(emb_norm).to("cuda")
+        with torch_mod.inference_mode():
+            for start in range(0, m, block):
+                end = min(start + block, m)
+                sims = emb_t[start:end] @ emb_t[start:].T
+                mask = sims >= embedding_min_cosine
+                rows, cols = torch_mod.where(mask)
+                for r_off, c_off in zip(rows.cpu().tolist(), cols.cpu().tolist(), strict=True):
+                    i_sub = start + r_off
+                    j_sub = start + c_off
+                    if j_sub <= i_sub:
+                        continue
+                    if uf.union(int(valid_record_indices[i_sub]), int(valid_record_indices[j_sub])):
+                        l4_links += 1
+        return l4_links
+
+    for start in range(0, m, block):
+        end = min(start + block, m)
+        sims = emb_norm[start:end] @ emb_norm[start:].T
+        rows, cols = np.where(sims >= embedding_min_cosine)
+        for r_off, c_off in zip(rows, cols, strict=True):
+            i_sub = start + int(r_off)
+            j_sub = start + int(c_off)
+            if j_sub <= i_sub:
+                continue
+            if uf.union(int(valid_record_indices[i_sub]), int(valid_record_indices[j_sub])):
+                l4_links += 1
+    return l4_links
+
+
 def deduplicate_records(
     records: list[ISICRecord],
     *,
     embeddings: np.ndarray | None = None,
+    embedding_isic_ids: Sequence[str] | None = None,
+    embedding_present_mask: np.ndarray | None = None,
     phash_max_hamming: int = 6,
     embedding_min_cosine: float = 0.95,
+    use_gpu_if_available: bool = True,
 ) -> tuple[list[ISICRecord], DedupAuditResult]:
     """Run 4-level deduplication on ISICRecords and return unique records + audit."""
     unique_records, overlaps = merge_exact_isic_ids(records)
@@ -180,6 +251,8 @@ def deduplicate_records(
                     continue
                 for j_pos in range(i_pos + 1, len(idxs)):
                     b = idxs[j_pos]
+                    if uf.find(a) == uf.find(b):
+                        continue
                     pair = (a, b) if a < b else (b, a)
                     if pair in checked_pairs:
                         continue
@@ -189,27 +262,46 @@ def deduplicate_records(
                         if uf.union(a, b):
                             l3_links += 1
 
-    # Level 4: Batched cosine similarity on L2-normalized embeddings
+    # Level 4: Batched cosine similarity on aligned L2-normalized embeddings
     l4_links = 0
     if embeddings is not None and n > 1:
-        if len(embeddings) != n:
-            raise ValueError(f"embeddings length ({len(embeddings)}) != unique records ({n})")
-        emb = np.asarray(embeddings, dtype=np.float32)
-        norms = np.linalg.norm(emb, axis=1, keepdims=True)
-        norms = np.maximum(norms, 1e-12)
-        emb_norm = emb / norms
-        block = 1024
-        for start in range(0, n, block):
-            end = min(start + block, n)
-            sims = emb_norm[start:end] @ emb_norm[start:].T
-            rows, cols = np.where(sims >= embedding_min_cosine)
-            for r_off, c_off in zip(rows, cols, strict=True):
-                i = start + int(r_off)
-                j = start + int(c_off)
-                if j <= i:
-                    continue
-                if uf.union(i, j):
-                    l4_links += 1
+        if embedding_isic_ids is not None:
+            if len(embedding_isic_ids) != len(embeddings):
+                raise ValueError(
+                    f"embedding_isic_ids length ({len(embedding_isic_ids)}) "
+                    f"!= embeddings length ({len(embeddings)})"
+                )
+            id_to_row = {iid: idx for idx, iid in enumerate(embedding_isic_ids)}
+            matched_rec_indices: list[int] = []
+            matched_emb_rows: list[int] = []
+            for rec_idx, rec in enumerate(unique_records):
+                emb_row = id_to_row.get(rec.isic_id)
+                if emb_row is not None:
+                    matched_rec_indices.append(rec_idx)
+                    matched_emb_rows.append(emb_row)
+            valid_record_indices = np.asarray(matched_rec_indices, dtype=np.int64)
+            valid_emb_matrix = embeddings[matched_emb_rows] if matched_emb_rows else embeddings[:0]
+        elif embedding_present_mask is not None:
+            if len(embeddings) != n or len(embedding_present_mask) != n:
+                raise ValueError(
+                    f"embeddings/mask length ({len(embeddings)}/{len(embedding_present_mask)}) "
+                    f"!= unique records ({n})"
+                )
+            valid_record_indices = np.where(embedding_present_mask)[0]
+            valid_emb_matrix = embeddings[valid_record_indices]
+        else:
+            if len(embeddings) != n:
+                raise ValueError(f"embeddings length ({len(embeddings)}) != unique records ({n})")
+            valid_record_indices = np.arange(n, dtype=np.int64)
+            valid_emb_matrix = embeddings
+
+        l4_links = _level4_embedding_clusters(
+            uf,
+            valid_record_indices,
+            valid_emb_matrix,
+            embedding_min_cosine=embedding_min_cosine,
+            use_gpu_if_available=use_gpu_if_available,
+        )
 
     root_to_gid: dict[int, str] = {}
     group_id_by_isic: dict[str, str] = {}

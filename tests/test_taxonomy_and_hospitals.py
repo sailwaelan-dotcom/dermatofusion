@@ -80,3 +80,36 @@ def test_hospital_canonicalization() -> None:
     assert canonicalize_hospital("Imperial College London", 399).cluster == "imperial_derm12345"
     assert canonicalize_hospital("Anonymous").cluster == "anonymous"
     assert canonicalize_hospital(None).cluster == "anonymous"
+
+
+def test_hospital_multi_collection_promotion_and_precedence() -> None:
+    # Anonymous MSK-1..5 / PROVe-AI records promoted via source_collection_ids
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[65, 290]).cluster == "mskcc"
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[289]).cluster == "mskcc"
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[218]).cluster == "mskcc"
+
+    # Multi-site challenge/benchmark collections alone must NOT promote anonymous
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[65, 70, 571]).cluster == (
+        "anonymous"
+    )
+
+    # Explicit attribution takes precedence over noisy collection IDs
+    info_hiba = canonicalize_hospital(
+        "Hospital Italiano de Buenos Aires", source_collection_ids=[65, 290]
+    )
+    assert info_hiba.cluster == "hiba"
+
+    # Other single-site collections & attributions
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[215]).cluster == "sydney_rpa"
+    assert canonicalize_hospital("MEL-SELF Trial", source_collection_ids=[485]).cluster == (
+        "sydney_rpa"
+    )
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[176, 251]).cluster == "hiba"
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[410]).cluster == (
+        "ids_bald_acral"
+    )
+    assert canonicalize_hospital("Anonymous", source_collection_ids=[534]).cluster == "chile_sk"
+    assert canonicalize_hospital("Andreas Syggros Hospital, Athens").cluster == "athens"
+    assert canonicalize_hospital("University Hospital Basel").cluster == (
+        "other_university_hospital_basel"
+    )

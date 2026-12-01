@@ -1,4 +1,4 @@
-"""Command-line interface for DermaFusion Phase 0 ingestion, splits, shards, floor, and gates."""
+"""Command-line interface for DermaFusion ingestion, shards, embeddings, splits, and gates."""
 
 from __future__ import annotations
 
@@ -6,36 +6,75 @@ import argparse
 import io
 import json
 import sys
+import time
 from pathlib import Path
 
 import httpx
-import numpy as np
 from PIL import Image
 
 from dermatofusion.data.dedup import (
+    DedupAuditResult,
     build_leakage_free_splits,
     deduplicate_records,
     load_split_manifest,
     save_split_manifest,
 )
 from dermatofusion.data.isic_client import (
+    DEFAULT_KEY_COLLECTION_IDS,
     ISICArchiveClient,
     ISICRecord,
+    enrich_records_with_collections,
     parquet_to_records,
     records_to_parquet,
 )
-from dermatofusion.data.webdataset_shards import build_webdataset_shards
+from dermatofusion.data.webdataset_shards import ShardEntry, build_webdataset_shards
+from dermatofusion.embeddings.encoders import build_encoder
+from dermatofusion.embeddings.extractor import extract_embeddings_from_shards
+from dermatofusion.embeddings.registry import BACKBONE_CATALOG, get_backbone_entry
+from dermatofusion.embeddings.store import load_aligned_embeddings
 from dermatofusion.eval.metadata_baseline import (
     run_metadata_floor_evaluation,
     save_metadata_floor_report,
 )
 from dermatofusion.eval.metrics import evaluate_policy_gates, load_policy_gate_config
-from dermatofusion.provenance import load_track_config
+from dermatofusion.phase1.probes import (
+    run_phase1_probe_evaluation,
+    save_phase1_probe_report,
+)
+from dermatofusion.provenance import ProvenanceGuard, load_track_config
+
+
+def _resolve_index_collection_ids(
+    client: ISICArchiveClient,
+    tokens: list[str],
+) -> list[int]:
+    resolved: set[int] = set()
+    for raw in tokens:
+        tok = raw.strip().lower()
+        if not tok or tok == "none":
+            continue
+        if tok == "key":
+            resolved.update(DEFAULT_KEY_COLLECTION_IDS)
+        elif tok == "all":
+            for item in client.list_public_collections():
+                cid = item.get("id")
+                if cid is not None:
+                    resolved.add(int(cid))
+        else:
+            resolved.add(int(tok))
+    return sorted(resolved)
 
 
 def _cmd_ingest_isic(args: argparse.Namespace) -> int:
     collections = [int(c) for c in args.collections] if args.collections else None
+    index_tokens: list[str]
+    if args.index_collections is None:
+        index_tokens = ["key"] if collections is None else ["none"]
+    else:
+        index_tokens = list(args.index_collections)
+
     records: list[ISICRecord] = []
+    stats = None
     with ISICArchiveClient() as client:
         for rec in client.iter_images(
             query=args.query,
@@ -43,16 +82,58 @@ def _cmd_ingest_isic(args: argparse.Namespace) -> int:
             max_items=args.max_per_collection,
         ):
             records.append(rec)
+
+        target_index_ids = _resolve_index_collection_ids(client, index_tokens)
+        if target_index_ids and records:
+            coll_index = client.fetch_collection_index(
+                target_index_ids,
+                query=args.query,
+                max_workers=args.workers,
+            )
+            records, stats = enrich_records_with_collections(records, coll_index)
+
     records_to_parquet(records, args.output)
-    print(f"Ingested {len(records)} ISIC records -> {args.output}")
+    if args.collection_audit_out is not None and stats is not None:
+        args.collection_audit_out.parent.mkdir(parents=True, exist_ok=True)
+        args.collection_audit_out.write_text(stats.model_dump_json(indent=2), encoding="utf-8")
+
+    if stats is not None:
+        print(
+            f"Ingested {len(records)} ISIC records -> {args.output} "
+            f"(with_collections={stats.records_with_collections}, "
+            f"anonymous_promoted={stats.anonymous_promoted_total})"
+        )
+    else:
+        print(f"Ingested {len(records)} ISIC records -> {args.output}")
     return 0
 
 
 def _cmd_audit_splits(args: argparse.Namespace) -> int:
     records = parquet_to_records(args.registry)
     track = load_track_config(args.track)
-    embeddings = np.load(args.embeddings) if args.embeddings else None
-    unique_records, dedup_audit = deduplicate_records(records, embeddings=embeddings)
+
+    if args.embeddings is not None:
+        unique_ids = sorted({r.isic_id for r in records})
+        emb_matrix, present_mask = load_aligned_embeddings(
+            args.embeddings,
+            unique_ids,
+            track=track,
+            enforce_data_tiers=False,
+        )
+        unique_records, dedup_audit = deduplicate_records(
+            records,
+            embeddings=emb_matrix,
+            embedding_present_mask=present_mask,
+            phash_max_hamming=args.phash_max_hamming,
+            embedding_min_cosine=args.embedding_min_cosine,
+        )
+    else:
+        unique_records, dedup_audit = deduplicate_records(
+            records,
+            phash_max_hamming=args.phash_max_hamming,
+            embedding_min_cosine=args.embedding_min_cosine,
+        )
+
     manifest = build_leakage_free_splits(unique_records, dedup_audit, track)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -63,6 +144,7 @@ def _cmd_audit_splits(args: argparse.Namespace) -> int:
     print(
         f"Track={manifest.track_id} ({manifest.eval_protocol}): "
         f"unique={dedup_audit.unique_isic_count}, groups={dedup_audit.num_groups}, "
+        f"l4_links={dedup_audit.level4_embedding_links}, "
         f"quarantined={len(manifest.quarantined_cross_site_groups)}, "
         f"sha256={manifest.manifest_sha256[:12]}"
     )
@@ -76,14 +158,40 @@ def _cmd_audit_splits(args: argparse.Namespace) -> int:
 
 def _cmd_build_shards(args: argparse.Namespace) -> int:
     records = parquet_to_records(args.registry)
-    with httpx.Client(timeout=30.0) as http_client:
+    limits = httpx.Limits(
+        max_connections=max(32, args.workers * 2),
+        max_keepalive_connections=max(16, args.workers),
+    )
+    with httpx.Client(timeout=args.timeout, limits=limits) as http_client:
 
         def _load_image(rec: ISICRecord) -> Image.Image | None:
             if not rec.image_url:
                 return None
-            resp = http_client.get(rec.image_url)
-            resp.raise_for_status()
-            return Image.open(io.BytesIO(resp.content))
+            last_exc: Exception | None = None
+            for attempt in range(max(1, args.max_retries)):
+                try:
+                    resp = http_client.get(rec.image_url)
+                    status = getattr(resp, "status_code", 200)
+                    if status in (429, 500, 502, 503, 504):
+                        if attempt < args.max_retries - 1:
+                            time.sleep(min(10.0, 0.5 * (2**attempt)))
+                            continue
+                    resp.raise_for_status()
+                    with Image.open(io.BytesIO(resp.content)) as img:
+                        return img.convert("RGB")
+                except httpx.HTTPError as exc:
+                    last_exc = exc
+                    if attempt < args.max_retries - 1:
+                        time.sleep(min(10.0, 0.5 * (2**attempt)))
+            raise RuntimeError(f"Failed downloading {rec.isic_id}: {last_exc}")
+
+        def _on_shard(entry: ShardEntry, done: int, total: int, elapsed: float) -> None:
+            mb = entry.size_bytes / (1024 * 1024)
+            sync_tag = " [synced]" if args.sync_dir is not None else ""
+            print(
+                f"  [{done}/{total}] {entry.shard_name}: {entry.num_samples} imgs, "
+                f"{mb:.1f} MiB, sha256={entry.sha256[:10]}, {elapsed:.1f}s{sync_tag}"
+            )
 
         manifest = build_webdataset_shards(
             records,
@@ -92,10 +200,66 @@ def _cmd_build_shards(args: argparse.Namespace) -> int:
             target_size=args.target_size,
             quality=args.quality,
             max_samples_per_shard=args.max_per_shard,
+            num_workers=args.workers,
+            resume=args.resume,
+            sync_dir=args.sync_dir,
+            verify_existing=args.verify_existing,
+            on_shard_complete=_on_shard,
         )
     print(
         f"Built {len(manifest.shards)} shards "
-        f"({manifest.total_samples} images) -> {args.output_dir}"
+        f"({manifest.total_samples} images, failed={manifest.failed_count}) -> {args.output_dir}"
+    )
+    return 0
+
+
+def _cmd_extract_embeddings(args: argparse.Namespace) -> int:
+    track = load_track_config(args.track) if args.track is not None else None
+    spec = get_backbone_entry(args.backbone)
+    if track is not None:
+        ProvenanceGuard.validate(track, weight_licenses=[spec.weight_license], strict=True)
+
+    encoder = build_encoder(
+        args.backbone,
+        model_id=args.model_id,
+        device=args.device,
+        precision=args.precision,
+        img_size=args.img_size,
+        checkpoint_path=args.checkpoint,
+        panderm_repo=args.panderm_repo,
+    )
+
+    def _on_shard(
+        shard_name: str,
+        num_samples: int,
+        done: int,
+        total: int,
+        elapsed: float,
+    ) -> None:
+        rate = (num_samples / elapsed) if elapsed > 1e-6 else 0.0
+        sync_tag = " [synced]" if args.sync_dir is not None else ""
+        print(
+            f"  [{done}/{total}] {shard_name}: {num_samples} imgs "
+            f"({elapsed:.1f}s, {rate:.1f} img/s){sync_tag}"
+        )
+
+    manifest = extract_embeddings_from_shards(
+        args.shards_dir,
+        encoder,
+        args.output_dir,
+        batch_size=args.batch_size,
+        dtype=args.dtype,
+        track=track,
+        resume=args.resume,
+        sync_dir=args.sync_dir,
+        verify_existing=args.verify_existing,
+        max_shards=args.max_shards,
+        on_shard_complete=_on_shard,
+    )
+    print(
+        f"Extracted {manifest.num_samples}x{manifest.embedding_dim} ({manifest.dtype}) "
+        f"for {manifest.backbone_key} -> {args.output_dir} "
+        f"(sha256={manifest.embeddings_sha256[:12]})"
     )
     return 0
 
@@ -122,6 +286,57 @@ def _cmd_run_metadata_floor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_run_phase1_probes(args: argparse.Namespace) -> int:
+    records = parquet_to_records(args.registry)
+    manifest = load_split_manifest(args.splits)
+    track = load_track_config(args.track)
+    policy = load_policy_gate_config(args.policy) if args.policy else None
+    dedup_audit = (
+        DedupAuditResult.model_validate_json(args.dedup_audit.read_text(encoding="utf-8"))
+        if args.dedup_audit is not None
+        else None
+    )
+    artifacts_dir = (args.output_dir / "artifacts") if args.save_artifacts else None
+
+    report = run_phase1_probe_evaluation(
+        records,
+        manifest,
+        args.embeddings,
+        track,
+        probe_type=args.probe,
+        dedup_audit=dedup_audit,
+        ood_embedding_dirs=args.ood_embeddings or None,
+        policy=policy,
+        n_bootstrap=args.n_bootstrap,
+        inner_folds=args.inner_folds,
+        cbr_top_k=args.cbr_top_k,
+        artifacts_dir=artifacts_dir,
+    )
+    save_phase1_probe_report(report, args.output_dir)
+    print(
+        f"Phase 1 ({report.track_id} / {report.probe_type} / "
+        f"backbones={','.join(report.backbone_keys)}): "
+        f"macro_vision={report.macro_vision_auroc} vs meta={report.macro_metadata_auroc} "
+        f"(gain={report.macro_auroc_gain_over_metadata})"
+    )
+    for fold in report.folds:
+        if fold.vision_auroc_ci is None:
+            print(f"  [{fold.holdout_site}] SKIPPED ({fold.note})")
+        else:
+            dp = fold.delong_vs_metadata.p_value if fold.delong_vs_metadata else 1.0
+            print(
+                f"  [{fold.holdout_site}] Vis={fold.vision_auroc_ci.value:.4f} | "
+                f"Meta={fold.metadata_auroc:.4f} | Gain={fold.auroc_gain_over_metadata:+.4f} "
+                f"(p={dp:.2e}) | HardBiopsy={fold.vision_only_hard_biopsy_auroc}"
+            )
+    if report.gate_verdict is not None:
+        print(
+            f"Policy Gate Verdict: {report.gate_verdict.decision} "
+            f"(failed={report.gate_verdict.failed_checks})"
+        )
+    return 0
+
+
 def _cmd_verify_gates(args: argparse.Namespace) -> int:
     policy = load_policy_gate_config(args.policy)
     payload = json.loads(args.snapshots.read_text(encoding="utf-8"))
@@ -144,6 +359,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--query", default="image_type:dermoscopic")
     p_ing.add_argument("--collections", nargs="*", type=int, default=None)
     p_ing.add_argument("--max-per-collection", type=int, default=None)
+    p_ing.add_argument(
+        "--index-collections",
+        nargs="*",
+        default=None,
+        help="Collections to index into source_collection_ids ('key', 'all', 'none', or IDs).",
+    )
+    p_ing.add_argument("--workers", type=int, default=6)
+    p_ing.add_argument("--collection-audit-out", type=Path, default=None)
     p_ing.add_argument("--output", type=Path, required=True)
     p_ing.set_defaults(func=_cmd_ingest_isic)
 
@@ -151,6 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_spl.add_argument("--registry", type=Path, required=True)
     p_spl.add_argument("--track", type=Path, required=True)
     p_spl.add_argument("--embeddings", type=Path, default=None)
+    p_spl.add_argument("--phash-max-hamming", type=int, default=6)
+    p_spl.add_argument("--embedding-min-cosine", type=float, default=0.95)
     p_spl.add_argument("--output-dir", type=Path, required=True)
     p_spl.set_defaults(func=_cmd_audit_splits)
 
@@ -160,7 +385,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--target-size", type=int, default=512)
     p_sh.add_argument("--quality", type=int, default=90)
     p_sh.add_argument("--max-per-shard", type=int, default=1500)
+    p_sh.add_argument("--workers", type=int, default=16)
+    p_sh.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    p_sh.add_argument("--sync-dir", type=Path, default=None)
+    p_sh.add_argument("--max-retries", type=int, default=4)
+    p_sh.add_argument("--timeout", type=float, default=30.0)
+    p_sh.add_argument("--verify-existing", action=argparse.BooleanOptionalAction, default=True)
     p_sh.set_defaults(func=_cmd_build_shards)
+
+    p_ext = sub.add_parser(
+        "extract-embeddings",
+        help="Extract Phase 1 L2-normalized embeddings from WebDataset shards.",
+    )
+    p_ext.add_argument("--shards-dir", type=Path, required=True)
+    p_ext.add_argument(
+        "--backbone",
+        choices=sorted(BACKBONE_CATALOG),
+        required=True,
+    )
+    p_ext.add_argument("--output-dir", type=Path, required=True)
+    p_ext.add_argument("--sync-dir", type=Path, default=None)
+    p_ext.add_argument("--track", type=Path, default=None)
+    p_ext.add_argument("--model-id", default=None)
+    p_ext.add_argument("--checkpoint", type=Path, default=None)
+    p_ext.add_argument("--panderm-repo", type=Path, default=None)
+    p_ext.add_argument("--img-size", type=int, default=None)
+    p_ext.add_argument("--batch-size", type=int, default=64)
+    p_ext.add_argument("--dtype", choices=["float16", "float32"], default="float16")
+    p_ext.add_argument("--device", default="auto")
+    p_ext.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
+    p_ext.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    p_ext.add_argument("--verify-existing", action=argparse.BooleanOptionalAction, default=True)
+    p_ext.add_argument("--max-shards", type=int, default=None)
+    p_ext.set_defaults(func=_cmd_extract_embeddings)
 
     p_mf = sub.add_parser("run-metadata-floor", help="Evaluate MetadataOnlyBaseline floor.")
     p_mf.add_argument("--registry", type=Path, required=True)
@@ -168,6 +425,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_mf.add_argument("--output-dir", type=Path, required=True)
     p_mf.add_argument("--n-bootstrap", type=int, default=500)
     p_mf.set_defaults(func=_cmd_run_metadata_floor)
+
+    p_p1 = sub.add_parser(
+        "run-phase1-probes",
+        help="Run Phase 1 Foundation Probes, DeLong vs Metadata Floor, OOD, CBR & Calibration.",
+    )
+    p_p1.add_argument("--registry", type=Path, required=True)
+    p_p1.add_argument("--splits", type=Path, required=True)
+    p_p1.add_argument("--track", type=Path, required=True)
+    p_p1.add_argument("--embeddings", type=Path, nargs="+", required=True)
+    p_p1.add_argument("--dedup-audit", type=Path, default=None)
+    p_p1.add_argument("--ood-embeddings", type=Path, nargs="*", default=None)
+    p_p1.add_argument("--probe", choices=["logistic", "mlp", "lgbm"], default="logistic")
+    p_p1.add_argument("--n-bootstrap", type=int, default=500)
+    p_p1.add_argument("--inner-folds", type=int, default=3)
+    p_p1.add_argument("--cbr-top-k", type=int, default=5)
+    p_p1.add_argument("--save-artifacts", action=argparse.BooleanOptionalAction, default=True)
+    p_p1.add_argument("--policy", type=Path, default=Path("configs/gates/policy_gates.yaml"))
+    p_p1.add_argument("--output-dir", type=Path, required=True)
+    p_p1.set_defaults(func=_cmd_run_phase1_probes)
 
     p_vg = sub.add_parser("verify-gates", help="Verify Policy-as-Code snapshots.")
     p_vg.add_argument("--policy", type=Path, default=Path("configs/gates/policy_gates.yaml"))

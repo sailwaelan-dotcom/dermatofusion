@@ -1,0 +1,395 @@
+"""Tests for Phase 1 Foundation Probes, DeLong, OOD, CBR, Calibration & CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from dermatofusion.cli import main as cli_main
+from dermatofusion.data.dedup import build_leakage_free_splits, deduplicate_records
+from dermatofusion.data.isic_client import ISICRecord, records_to_parquet
+from dermatofusion.data.taxonomy import DiagnosisClass
+from dermatofusion.data.webdataset_shards import build_webdataset_shards
+from dermatofusion.embeddings.extractor import extract_embeddings_from_shards
+from dermatofusion.embeddings.registry import get_backbone_entry
+from dermatofusion.embeddings.store import EmbeddingRecord
+from dermatofusion.eval.metrics import load_policy_gate_config
+from dermatofusion.phase1.calibration import (
+    MulticlassConformalCalibrator,
+    apply_temperature_scaling_array,
+    compute_prevalence_adjusted_npv,
+    fit_temperature_scaling,
+    fit_triage_thresholds,
+)
+from dermatofusion.phase1.cbr import CaseBasedRetriever
+from dermatofusion.phase1.ood import EmbeddingOODDetector
+from dermatofusion.phase1.probes import (
+    run_phase1_probe_evaluation,
+    save_phase1_probe_report,
+)
+from dermatofusion.provenance import (
+    DataLicenseTier,
+    ProvenanceViolationError,
+    WeightLicense,
+    load_track_config,
+)
+
+
+def test_calibration_t_guard_thresholds_npv_and_conformal() -> None:
+    rng = np.random.default_rng(11)
+    y = np.array([0] * 100 + [1] * 100, dtype=np.int64)
+    y_mel = np.array([False] * 150 + [True] * 50, dtype=bool)
+    probs = np.concatenate(
+        [
+            np.clip(rng.normal(0.18, 0.12, 100), 0.01, 0.95),
+            np.clip(rng.normal(0.82, 0.12, 100), 0.05, 0.99),
+        ]
+    )
+
+    cal = fit_temperature_scaling(probs, y)
+    assert cal.temperature >= 1.0
+    cal_probs = apply_temperature_scaling_array(probs, cal.temperature)
+    assert cal_probs.shape == probs.shape
+
+    with pytest.raises(ValueError, match=">= 1.0"):
+        apply_temperature_scaling_array(probs, 0.8)
+
+    thr = fit_triage_thresholds(
+        cal_probs,
+        y.astype(bool),
+        y_mel,
+        malignant_min_sensitivity=0.95,
+        melanoma_min_sensitivity=0.95,
+    )
+    assert 0.0 < thr.tau_green_max <= thr.tau_red_min < 1.0
+    assert thr.oof_malignant_sensitivity >= 0.95
+    assert thr.oof_melanoma_sensitivity is not None and thr.oof_melanoma_sensitivity >= 0.95
+
+    npv = compute_prevalence_adjusted_npv(0.95, 0.50, prevalence=0.13)
+    expected = (0.50 * 0.87) / (0.50 * 0.87 + 0.05 * 0.13)
+    assert npv == pytest.approx(expected)
+
+    # Conformal prediction sets
+    classes = [DiagnosisClass.NEVUS, DiagnosisClass.MELANOMA, DiagnosisClass.BENIGN_KERATOSIS]
+    oof_cls_probs = np.tile([0.7, 0.2, 0.1], (60, 1))
+    y_cls = [DiagnosisClass.NEVUS] * 45 + [DiagnosisClass.MELANOMA] * 15
+    oof_cls_probs[45:] = [0.15, 0.75, 0.10]
+    conf = MulticlassConformalCalibrator.fit(oof_cls_probs, y_cls, classes, alpha=0.05)
+    sets = conf.predict_sets(oof_cls_probs)
+    cov, mean_sz, _ = conf.evaluate_sets(sets, y_cls)
+    assert cov >= 0.93
+    assert mean_sz >= 1.0
+
+
+def test_ood_detector_and_provenance(tmp_path: Path) -> None:
+    rng = np.random.default_rng(21)
+    comm_plus = load_track_config(Path("configs/tracks/commercial_plus.yaml"))
+
+    # ID embeddings clustered in first 8 dims
+    train_id = np.zeros((120, 16), dtype=np.float32)
+    train_id[:, :8] = rng.normal(loc=1.0, scale=0.25, size=(120, 8))
+    test_id = np.zeros((40, 16), dtype=np.float32)
+    test_id[:, :8] = rng.normal(loc=1.0, scale=0.25, size=(40, 8))
+
+    # Non-skin OOD embeddings in orthogonal dims 8..16
+    ext_ood = np.zeros((30, 16), dtype=np.float32)
+    ext_ood[:, 8:] = rng.normal(loc=3.0, scale=0.2, size=(30, 8))
+
+    det = EmbeddingOODDetector.fit(
+        train_id,
+        license_tiers=[DataLicenseTier.OSI_PERMISSIVE] * len(train_id),
+        weight_licenses=[WeightLicense.APACHE_2_0],
+        backbone_keys=["dinov2_large_reg4"],
+        track=comm_plus,
+        k_neighbors=5,
+        id_quantile=0.98,
+    )
+    rep = det.evaluate(test_id, ood_embeddings=ext_ood)
+    assert rep.ood_abstention_rate == 1.0
+    assert rep.auroc_id_vs_ood is not None and rep.auroc_id_vs_ood > 0.99
+
+    ood_dir = tmp_path / "ood_art"
+    det.save(ood_dir)
+    reloaded = EmbeddingOODDetector.load(ood_dir, track=comm_plus)
+    assert np.allclose(reloaded.score(ext_ood), det.score(ext_ood), atol=1e-2)
+
+    # Commercial track rejects NC_RESEARCH OOD data and CC-BY-NC-ND weights
+    with pytest.raises(ProvenanceViolationError, match="ood tier"):
+        EmbeddingOODDetector.fit(
+            train_id,
+            license_tiers=[DataLicenseTier.NC_RESEARCH] * len(train_id),
+            weight_licenses=[WeightLicense.APACHE_2_0],
+            track=comm_plus,
+        )
+    with pytest.raises(ProvenanceViolationError, match="weight license"):
+        EmbeddingOODDetector.fit(
+            train_id,
+            license_tiers=[DataLicenseTier.OSI_PERMISSIVE] * len(train_id),
+            weight_licenses=[WeightLicense.CC_BY_NC_ND_4_0],
+            track=comm_plus,
+        )
+
+
+def test_cbr_retriever_and_provenance(tmp_path: Path) -> None:
+    comm_plus = load_track_config(Path("configs/tracks/commercial_plus.yaml"))
+    rng = np.random.default_rng(31)
+
+    train_emb = np.zeros((40, 12), dtype=np.float32)
+    train_recs: list[EmbeddingRecord] = []
+    for i in range(40):
+        is_mal = i >= 20
+        train_emb[i, 0 if not is_mal else 1] = 2.0
+        train_emb[i] += rng.normal(0.0, 0.05, size=12)
+        train_recs.append(
+            EmbeddingRecord(
+                row_index=i,
+                isic_id=f"ISIC_TR_{i:02d}",
+                shard_name="shard-000000.tar",
+                pre_norm_l2=2.0,
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                hospital_cluster="mskcc",
+                fine_class=(
+                    DiagnosisClass.MELANOMA.value if is_mal else DiagnosisClass.NEVUS.value
+                ),
+                binary_malignant=is_mal,
+                is_melanoma=is_mal,
+            )
+        )
+
+    cbr = CaseBasedRetriever.fit(
+        train_emb,
+        train_recs,
+        weight_licenses=[WeightLicense.APACHE_2_0],
+        backbone_keys=["dinov2_large_reg4"],
+        track=comm_plus,
+    )
+
+    test_emb = np.zeros((10, 12), dtype=np.float32)
+    test_recs: list[EmbeddingRecord] = []
+    for i in range(10):
+        is_mal = i >= 5
+        test_emb[i, 0 if not is_mal else 1] = 2.0
+        test_recs.append(
+            EmbeddingRecord(
+                row_index=i,
+                isic_id=f"ISIC_TE_{i:02d}",
+                shard_name="shard-000001.tar",
+                pre_norm_l2=2.0,
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                hospital_cluster="hiba",
+                fine_class=(
+                    DiagnosisClass.MELANOMA.value if is_mal else DiagnosisClass.NEVUS.value
+                ),
+                binary_malignant=is_mal,
+                is_melanoma=is_mal,
+            )
+        )
+
+    metrics = cbr.evaluate(test_emb, test_recs, top_k=3, knn_k=5)
+    assert metrics.top1_binary_accuracy == 1.0
+    assert metrics.knn_malignancy_auroc == 1.0
+
+    cbr_dir = tmp_path / "cbr_art"
+    cbr.save(cbr_dir)
+    reloaded = CaseBasedRetriever.load(cbr_dir, track=comm_plus)
+    nbrs = reloaded.query(test_emb[:2], top_k=2)
+    assert len(nbrs) == 2 and nbrs[0][0].binary_malignant is False
+
+    # NC data in CBR rejected on commercial track
+    nc_recs = [train_recs[0].model_copy(update={"license_tier": DataLicenseTier.NC_RESEARCH})]
+    with pytest.raises(ProvenanceViolationError, match="cbr tier"):
+        CaseBasedRetriever.fit(
+            train_emb[:1],
+            nc_recs,
+            weight_licenses=[WeightLicense.APACHE_2_0],
+            track=comm_plus,
+        )
+
+
+def test_phase1_probes_end_to_end_and_cli(tmp_path: Path) -> None:
+    rng = np.random.default_rng(99)
+    records: list[ISICRecord] = []
+    # Build 120 records across mskcc (train/test), hiba (train/test), plus 10 NC barcelona records
+    for i in range(130):
+        if i < 60:
+            site = "mskcc"
+            tier = DataLicenseTier.OSI_PERMISSIVE
+        elif i < 120:
+            site = "hiba"
+            tier = DataLicenseTier.OSI_PERMISSIVE
+        else:
+            site = "barcelona"
+            tier = DataLicenseTier.NC_RESEARCH
+
+        is_mal = (i % 2) == 0
+        # Metadata intentionally weak/noisy so Vision Probe beats Metadata Floor by >> +0.08
+        records.append(
+            ISICRecord(
+                isic_id=f"ISIC_P1_{i:03d}",
+                hospital_cluster=site,
+                license_tier=tier,
+                diagnosis_confirm_type="histopathology",
+                fine_class=(
+                    DiagnosisClass.MELANOMA
+                    if is_mal
+                    else DiagnosisClass.BENIGN_KERATOSIS
+                ),
+                binary_malignant=is_mal,
+                is_melanoma=is_mal,
+                is_hard_benign_mimic=(not is_mal),
+                age_approx=float(rng.normal(52.0, 10.0)),
+                sex="male" if (i % 3 == 0) else "female",
+                anatom_site="trunk",
+            )
+        )
+
+    reg_path = tmp_path / "reg.parquet"
+    records_to_parquet(records, reg_path)
+
+    # Encode deterministic pixel signal in synthetic shards
+    def _loader(rec: ISICRecord) -> Image.Image:
+        # Malignant -> strong red channel; Benign -> strong blue channel
+        if rec.binary_malignant:
+            return Image.new("RGB", (32, 32), (220, 40, 40))
+        return Image.new("RGB", (32, 32), (40, 40, 220))
+
+    shards_dir = tmp_path / "shards"
+    build_webdataset_shards(records, _loader, shards_dir, max_samples_per_shard=50)
+
+    class _SignalEncoder:
+        def __init__(self, key: str, dim: int) -> None:
+            self.spec = get_backbone_entry(key)
+            self.model_id = self.spec.default_model_id
+            self.img_size = self.spec.default_img_size
+            self.dim = dim
+
+        def encode_pil_batch(self, images: list[Image.Image]) -> np.ndarray:
+            rows: list[np.ndarray] = []
+            for img in images:
+                px = np.asarray(img, dtype=np.float32)[0, 0]
+                v = rng.normal(0.0, 0.15, size=self.dim).astype(np.float32)
+                v[0] = (px[0] - px[2]) / 100.0
+                v[1] = px[0] / 255.0
+                rows.append(v)
+            return np.vstack(rows)
+
+    d2_dir = tmp_path / "emb_d2"
+    ms_dir = tmp_path / "emb_ms"
+    dl_dir = tmp_path / "emb_dl"
+    extract_embeddings_from_shards(shards_dir, _SignalEncoder("dinov2_large_reg4", 12), d2_dir)
+    extract_embeddings_from_shards(shards_dir, _SignalEncoder("medsiglip_448", 12), ms_dir)
+    extract_embeddings_from_shards(shards_dir, _SignalEncoder("dermlip", 8), dl_dir)
+
+    # External OOD store (orthogonal vectors)
+    ood_recs = [
+        ISICRecord(
+            isic_id=f"NONSKIN_{i:02d}",
+            hospital_cluster="anonymous",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+        )
+        for i in range(12)
+    ]
+    ood_shards = tmp_path / "ood_shards"
+    build_webdataset_shards(
+        ood_recs,
+        lambda r: Image.new("RGB", (32, 32), (10, 240, 10)),
+        ood_shards,
+        max_samples_per_shard=12,
+    )
+
+    class _OODEncoder:
+        def __init__(self, key: str, dim: int) -> None:
+            self.spec = get_backbone_entry(key)
+            self.model_id = self.spec.default_model_id
+            self.img_size = self.spec.default_img_size
+            self.dim = dim
+
+        def encode_pil_batch(self, images: list[Image.Image]) -> np.ndarray:
+            arr = np.zeros((len(images), self.dim), dtype=np.float32)
+            arr[:, -3:] = 4.0
+            return arr
+
+    ood_d2_dir = tmp_path / "ood_d2"
+    ood_ms_dir = tmp_path / "ood_ms"
+    extract_embeddings_from_shards(ood_shards, _OODEncoder("dinov2_large_reg4", 12), ood_d2_dir)
+    extract_embeddings_from_shards(ood_shards, _OODEncoder("medsiglip_448", 12), ood_ms_dir)
+
+    comm_plus = load_track_config(Path("configs/tracks/commercial_plus.yaml"))
+    policy = load_policy_gate_config(Path("configs/gates/policy_gates.yaml"))
+    unique_recs, dedup_audit = deduplicate_records(records)
+    split_manifest = build_leakage_free_splits(unique_recs, dedup_audit, comm_plus)
+    splits_path = tmp_path / "split_manifest.json"
+    splits_path.write_text(split_manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    # Run fused multi-backbone probes across logistic, mlp, and lgbm
+    for ptype in ("logistic", "mlp", "lgbm"):
+        report = run_phase1_probe_evaluation(
+            unique_recs,
+            split_manifest,
+            [d2_dir, ms_dir],
+            comm_plus,
+            probe_type=ptype,
+            dedup_audit=dedup_audit,
+            ood_embedding_dirs=[ood_d2_dir, ood_ms_dir],
+            policy=policy,
+            n_bootstrap=40,
+            artifacts_dir=tmp_path / f"art_{ptype}",
+        )
+        assert report.macro_vision_auroc is not None and report.macro_vision_auroc > 0.95
+        assert report.macro_auroc_gain_over_metadata is not None
+        assert report.macro_auroc_gain_over_metadata >= 0.08
+        assert report.pooled_delong_vs_metadata is not None
+        assert report.pooled_delong_vs_metadata.p_value < 0.01
+        assert report.min_calibration_temperature is not None
+        assert report.min_calibration_temperature >= 1.0
+        assert report.gate_verdict is not None
+        assert report.gate_verdict.decision == "PASS"
+
+    save_phase1_probe_report(report, tmp_path / "rep_out")
+    assert (tmp_path / "rep_out" / "phase1_probe_report.json").is_file()
+    assert (tmp_path / "rep_out" / "phase1_probe_report.md").is_file()
+
+    # Commercial track rejects NC-ND dermlip store
+    with pytest.raises(ProvenanceViolationError, match="weight license"):
+        run_phase1_probe_evaluation(
+            unique_recs,
+            split_manifest,
+            [dl_dir],
+            comm_plus,
+            n_bootstrap=20,
+        )
+
+    # CLI run-phase1-probes end-to-end
+    cli_out = tmp_path / "cli_phase1"
+    assert (
+        cli_main(
+            [
+                "run-phase1-probes",
+                "--registry",
+                str(reg_path),
+                "--splits",
+                str(splits_path),
+                "--track",
+                "configs/tracks/commercial_plus.yaml",
+                "--embeddings",
+                str(d2_dir),
+                str(ms_dir),
+                "--ood-embeddings",
+                str(ood_d2_dir),
+                str(ood_ms_dir),
+                "--probe",
+                "logistic",
+                "--n-bootstrap",
+                "30",
+                "--output-dir",
+                str(cli_out),
+            ]
+        )
+        == 0
+    )
+    cli_rep = json.loads((cli_out / "phase1_probe_report.json").read_text(encoding="utf-8"))
+    assert cli_rep["gate_verdict"]["decision"] == "PASS"
