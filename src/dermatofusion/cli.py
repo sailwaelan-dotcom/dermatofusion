@@ -12,6 +12,12 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
+from dermatofusion.bundles.manifest import (
+    SignedBundleManifest,
+    create_signed_bundle,
+    generate_ed25519_keypair,
+    verify_signed_bundle,
+)
 from dermatofusion.data.dedup import (
     DedupAuditResult,
     build_leakage_free_splits,
@@ -41,7 +47,21 @@ from dermatofusion.phase1.probes import (
     run_phase1_probe_evaluation,
     save_phase1_probe_report,
 )
-from dermatofusion.provenance import ProvenanceGuard, load_track_config
+from dermatofusion.phase2 import (
+    ConvNeXtTrainConfig,
+    Phase2FusionReport,
+    evaluate_phase2_fusion,
+    export_checkpoint_to_onnx,
+    save_phase2_fusion_report,
+    train_convnext_folds,
+)
+from dermatofusion.provenance import (
+    BackboneSpec,
+    ProvenanceGuard,
+    TrackId,
+    WeightLicense,
+    load_track_config,
+)
 
 
 def _resolve_index_collection_ids(
@@ -368,6 +388,147 @@ def _cmd_verify_gates(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def _cmd_train_convnext(args: argparse.Namespace) -> int:
+    records = parquet_to_records(args.registry)
+    manifest = load_split_manifest(args.splits)
+    track = load_track_config(args.track)
+    dedup_audit = (
+        DedupAuditResult.model_validate_json(args.dedup_audit.read_text(encoding="utf-8"))
+        if args.dedup_audit is not None
+        else None
+    )
+    cfg = ConvNeXtTrainConfig(
+        model_name=args.model_name,
+        img_size=args.img_size,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum,
+        backbone_lr=args.backbone_lr,
+        head_lr=args.head_lr,
+        precision=args.precision,
+        grad_checkpointing=args.grad_checkpointing,
+        num_workers=args.num_workers,
+        max_train_samples=args.max_train_samples,
+        max_test_samples=args.max_test_samples,
+    )
+    report = train_convnext_folds(
+        records,
+        manifest,
+        args.shards_dir,
+        track,
+        args.output_dir,
+        config=cfg,
+        dedup_audit=dedup_audit,
+        fold_filter=args.folds or None,
+        sync_dir=args.sync_dir,
+        resume=args.resume,
+        export_onnx=args.export_onnx,
+    )
+    print(
+        f"Phase 2 ConvNeXtV2 ({report.track_id} / {report.model_name}): "
+        f"folds={len(report.folds)}, macro_test_auroc={report.macro_test_auroc}"
+    )
+    return 0
+
+
+def _cmd_export_onnx(args: argparse.Namespace) -> int:
+    rep = export_checkpoint_to_onnx(
+        args.checkpoint,
+        args.output,
+        model_name=args.model_name,
+        img_size=args.img_size,
+        opset_version=args.opset,
+        tolerance=args.tolerance,
+    )
+    print(
+        f"Exported ONNX -> {rep.onnx_path} "
+        f"(sha256={rep.onnx_sha256[:12]}, max_abs_diff={rep.max_abs_diff:.2e}, "
+        f"parity_passed={rep.parity_passed})"
+    )
+    return 0
+
+
+def _cmd_eval_phase2_fusion(args: argparse.Namespace) -> int:
+    records = parquet_to_records(args.registry)
+    manifest = load_split_manifest(args.splits)
+    track = load_track_config(args.track)
+    policy = load_policy_gate_config(args.policy) if args.policy else None
+    report = evaluate_phase2_fusion(
+        records,
+        manifest,
+        track,
+        cnn_dir=args.cnn_dir,
+        phase1_dir=args.phase1_dir,
+        onnx_report_path=args.onnx_report,
+        cnn_weight=args.cnn_weight,
+        policy=policy,
+    )
+    save_phase2_fusion_report(report, args.output_dir)
+    print(
+        f"Phase 2 Fusion ({report.track_id}): macro_cnn={report.macro_cnn_auroc}, "
+        f"macro_vit={report.macro_vit_auroc}, macro_ensemble={report.macro_ensemble_auroc}, "
+        f"gain={report.macro_auroc_gain_over_metadata}"
+    )
+    if report.gate_verdict is not None:
+        print(
+            f"Policy Gate Verdict: {report.gate_verdict.decision} "
+            f"(failed={report.gate_verdict.failed_checks})"
+        )
+    return 0
+
+
+def _cmd_package_bundle(args: argparse.Namespace) -> int:
+    track = load_track_config(args.track)
+    fusion_rep = Phase2FusionReport.model_validate_json(
+        args.fusion_report.read_text(encoding="utf-8")
+    )
+    verdict_str = fusion_rep.gate_verdict.decision if fusion_rep.gate_verdict else "BLOCK_DEPLOY"
+    if args.generate_keys_dir is not None:
+        args.generate_keys_dir.mkdir(parents=True, exist_ok=True)
+        priv_pem, pub_pem = generate_ed25519_keypair()
+        (args.generate_keys_dir / "bundle_ed25519_private.pem").write_bytes(priv_pem)
+        (args.generate_keys_dir / "bundle_ed25519_public.pem").write_bytes(pub_pem)
+    elif args.private_key is not None:
+        priv_pem = args.private_key.read_bytes()
+        if args.output_key_pub is None:
+            raise ValueError("--output-key-pub is required when using --private-key")
+        pub_pem = args.output_key_pub.read_bytes()
+    else:
+        raise ValueError(
+            "Provide either --private-key (with --output-key-pub) or --generate-keys-dir"
+        )
+
+    backbones = [
+        BackboneSpec(
+            name=f"{track.track_id.value}_backbone_{i}",
+            weight_license=wl,
+            role="cnn_or_vit",
+        )
+        for i, wl in enumerate(fusion_rep.weight_licenses or [WeightLicense.MIT])
+    ]
+    manifest = SignedBundleManifest(
+        bundle_id=args.bundle_id,
+        track_id=TrackId(fusion_rep.track_id),
+        backbones=backbones,
+        data_license_tiers=fusion_rep.data_license_tiers,
+        cbr_license_tiers=fusion_rep.data_license_tiers,
+        ood_license_tiers=fusion_rep.data_license_tiers,
+        calibration_license_tiers=fusion_rep.data_license_tiers,
+        policy_gate_verdict=verdict_str,
+        calibration_temperature=fusion_rep.min_calibration_temperature,
+    )
+    manifest_path = create_signed_bundle(args.bundle_dir, manifest, track, priv_pem)
+    verified = verify_signed_bundle(args.bundle_dir, track, pub_pem)
+    if args.output_key_pub is not None and args.generate_keys_dir is not None:
+        args.output_key_pub.parent.mkdir(parents=True, exist_ok=True)
+        args.output_key_pub.write_bytes(pub_pem)
+    print(
+        f"Signed & verified bundle '{verified.bundle_id}' ({verified.track_id.value}, "
+        f"files={len(verified.files)}) -> {manifest_path}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dermatofusion", description="DermaFusion CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -478,6 +639,66 @@ def build_parser() -> argparse.ArgumentParser:
         "--snapshots", type=Path, default=Path("configs/gates/reference_snapshots.json")
     )
     p_vg.set_defaults(func=_cmd_verify_gates)
+
+    p_cn = sub.add_parser("train-convnext", help="Fine-tune Phase 2 ConvNeXtV2-Base per fold.")
+    p_cn.add_argument("--shards-dir", type=Path, required=True)
+    p_cn.add_argument("--registry", type=Path, required=True)
+    p_cn.add_argument("--splits", type=Path, required=True)
+    p_cn.add_argument("--dedup-audit", type=Path, default=None)
+    p_cn.add_argument("--track", type=Path, required=True)
+    p_cn.add_argument("--output-dir", type=Path, required=True)
+    p_cn.add_argument("--sync-dir", type=Path, default=None)
+    p_cn.add_argument("--folds", nargs="*", default=None)
+    p_cn.add_argument("--model-name", default="convnextv2_base.fcmae_ft_in22k_in1k_384")
+    p_cn.add_argument("--img-size", type=int, default=384)
+    p_cn.add_argument("--epochs", type=int, default=6)
+    p_cn.add_argument("--batch-size", type=int, default=16)
+    p_cn.add_argument("--grad-accum", type=int, default=2)
+    p_cn.add_argument("--backbone-lr", type=float, default=1e-4)
+    p_cn.add_argument("--head-lr", type=float, default=5e-4)
+    p_cn.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
+    p_cn.add_argument("--grad-checkpointing", action=argparse.BooleanOptionalAction, default=True)
+    p_cn.add_argument("--num-workers", type=int, default=2)
+    p_cn.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    p_cn.add_argument("--export-onnx", action=argparse.BooleanOptionalAction, default=True)
+    p_cn.add_argument("--max-train-samples", type=int, default=None)
+    p_cn.add_argument("--max-test-samples", type=int, default=None)
+    p_cn.set_defaults(func=_cmd_train_convnext)
+
+    p_ox = sub.add_parser(
+        "export-onnx", help="Export ConvNeXtV2 checkpoint to ONNX with parity check."
+    )
+    p_ox.add_argument("--checkpoint", type=Path, required=True)
+    p_ox.add_argument("--model-name", default="convnextv2_base.fcmae_ft_in22k_in1k_384")
+    p_ox.add_argument("--img-size", type=int, default=384)
+    p_ox.add_argument("--opset", type=int, default=17)
+    p_ox.add_argument("--tolerance", type=float, default=1e-4)
+    p_ox.add_argument("--output", type=Path, required=True)
+    p_ox.set_defaults(func=_cmd_export_onnx)
+
+    p_f2 = sub.add_parser(
+        "eval-phase2-fusion", help="Evaluate Phase 2 2-branch fusion & System 1 gates."
+    )
+    p_f2.add_argument("--registry", type=Path, required=True)
+    p_f2.add_argument("--splits", type=Path, required=True)
+    p_f2.add_argument("--track", type=Path, required=True)
+    p_f2.add_argument("--cnn-dir", type=Path, required=True)
+    p_f2.add_argument("--phase1-dir", type=Path, required=True)
+    p_f2.add_argument("--onnx-report", type=Path, default=None)
+    p_f2.add_argument("--cnn-weight", type=float, default=0.5)
+    p_f2.add_argument("--policy", type=Path, default=Path("configs/gates/policy_gates.yaml"))
+    p_f2.add_argument("--output-dir", type=Path, required=True)
+    p_f2.set_defaults(func=_cmd_eval_phase2_fusion)
+
+    p_pb = sub.add_parser("package-bundle", help="Sign and verify an Ed25519 Signed Model Bundle.")
+    p_pb.add_argument("--bundle-dir", type=Path, required=True)
+    p_pb.add_argument("--track", type=Path, required=True)
+    p_pb.add_argument("--bundle-id", required=True)
+    p_pb.add_argument("--fusion-report", type=Path, required=True)
+    p_pb.add_argument("--private-key", type=Path, default=None)
+    p_pb.add_argument("--generate-keys-dir", type=Path, default=None)
+    p_pb.add_argument("--output-key-pub", type=Path, default=None)
+    p_pb.set_defaults(func=_cmd_package_bundle)
     return parser
 
 

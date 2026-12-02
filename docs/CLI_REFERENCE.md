@@ -142,3 +142,75 @@ dermatofusion verify-gates \
   --policy configs/gates/policy_gates.yaml \
   --snapshots configs/gates/reference_snapshots.json
 ```
+
+---
+
+## 8. `train-convnext` — Fine-tuning Phase 2 `ConvNeXtV2-Base`
+Entraîne la branche CNN locale `ConvNeXtV2-Base` par fold sur les shards `.tar` 512 px avec `ProvenanceGuard`, split interne train/val groupé, checkpointing résumable et export ONNX.
+
+```bash
+dermatofusion train-convnext \
+  --shards-dir /content/shards \
+  --registry /content/shards/shards_manifest.parquet \
+  --splits /content/splits_commercial_osi/split_manifest.json \
+  --dedup-audit /content/splits_commercial_osi/dedup_audit.json \
+  --track configs/tracks/commercial_osi.yaml \
+  --output-dir /content/phase2_cnn_osi
+```
+
+- `--shards-dir`, `--registry`, `--splits`, `--track`, `--output-dir` *(Path, requis)*.
+- `--dedup-audit` *(Path, défaut `None`)*, `--sync-dir` *(Path, défaut `None`)*, `--folds` *(str..., défaut `None`)*.
+- `--model-name` *(str, défaut `convnextv2_base.fcmae_ft_in22k_in1k_384`)*, `--img-size` *(int, défaut `384`)*.
+- `--epochs` *(int, défaut `6`)*, `--batch-size` *(int, défaut `16`)*, `--grad-accum` *(int, défaut `2`)*.
+- `--backbone-lr` *(float, défaut `1e-4`)*, `--head-lr` *(float, défaut `5e-4`)*.
+- `--precision` (`auto` | `bf16` | `fp16` | `fp32`, défaut `auto`), `--num-workers` *(int, défaut `2`)*.
+- `--grad-checkpointing / --no-grad-checkpointing` *(défaut `True`)*, `--resume / --no-resume` *(défaut `True`)*, `--export-onnx / --no-export-onnx` *(défaut `True`)*.
+- `--max-train-samples`, `--max-test-samples` *(int, défaut `None`)*.
+
+---
+
+## 9. `export-onnx` — Export ONNX FP32 & Parité `<= 1e-4`
+Exporte un checkpoint `ConvNeXtV2-Base` en ONNX FP32 et vérifie la parité numérique CPU (`max_abs_diff <= tolerance`).
+
+```bash
+dermatofusion export-onnx \
+  --checkpoint /content/phase2_cnn_osi/mskcc/best_model.pt \
+  --output /content/phase2_cnn_osi/mskcc/convnextv2_base_mskcc.onnx
+```
+
+- `--checkpoint`, `--output` *(Path, requis)*, `--model-name`, `--img-size` *(défaut `384`)*, `--opset` *(int, défaut `17`)*, `--tolerance` *(float, défaut `1e-4`)*.
+
+---
+
+## 10. `eval-phase2-fusion` — Fusion 2-Branches & System 1
+Combine les prédictions Phase 2 (`ConvNeXtV2-Base`) et Phase 1 (`ViT`/`VLM` + métadonnées), audite l'escalade sur désaccord inter-branches via `resolve_triage_decision`, stratifie les sous-cohortes et évalue les Policy Gates.
+
+```bash
+dermatofusion eval-phase2-fusion \
+  --registry shards/shards_manifest.parquet \
+  --splits splits/splits_commercial_osi/split_manifest.json \
+  --track configs/tracks/commercial_osi.yaml \
+  --cnn-dir reports/phase2_cnn_osi \
+  --phase1-dir reports/phase1_l4_commercial_osi_dinov2_logistic \
+  --output-dir reports/phase2_fusion_osi
+```
+
+- `--registry`, `--splits`, `--track`, `--cnn-dir`, `--phase1-dir`, `--output-dir` *(Path, requis)*.
+- `--onnx-report` *(Path, défaut `None`)*, `--cnn-weight` *(float, défaut `0.5`)*, `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
+
+---
+
+## 11. `package-bundle` — Signature Ed25519 `SignedModelBundle`
+Vérifie `ProvenanceGuard`, `policy_gate_verdict == "PASS"` et `T >= 1.0`, hache les artefacts et signe `bundle_manifest.json` par Ed25519.
+
+```bash
+dermatofusion package-bundle \
+  --bundle-dir bundles/dermafusion_osi_v1 \
+  --track configs/tracks/commercial_osi.yaml \
+  --bundle-id dermafusion-osi-v1 \
+  --fusion-report reports/phase2_fusion_osi/phase2_fusion_report.json \
+  --generate-keys-dir keys/ \
+  --output-key-pub bundles/dermafusion_osi_v1_pub.pem
+```
+
+- `--bundle-dir`, `--track`, `--bundle-id`, `--fusion-report` *(requis)*, `--private-key`, `--generate-keys-dir`, `--output-key-pub` *(Path, optionnels)*.
