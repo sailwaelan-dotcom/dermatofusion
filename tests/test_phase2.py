@@ -480,3 +480,46 @@ def test_phase2_fusion_eval_gates_and_package_bundle_cli(tmp_path: Path) -> None
                 str(keys_dir),
             ]
         )
+
+
+def test_build_optimizer_param_groups_isolates_head_and_no_decay() -> None:
+    from dermatofusion.phase2.convnext_trainer import _build_optimizer_param_groups
+
+    class _FakeParam:
+        def __init__(self, ndim: int, name: str) -> None:
+            self.ndim = ndim
+            self.name = name
+            self.requires_grad = True
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self._params = [
+                ("stages.2.blocks.25.mlp.fc1.weight", _FakeParam(2, "fc1")),
+                ("stages.2.blocks.25.mlp.fc2.weight", _FakeParam(2, "fc2")),
+                ("stages.2.blocks.25.mlp.grn.gamma", _FakeParam(2, "grn")),
+                ("stages.2.blocks.25.norm.weight", _FakeParam(1, "bnorm")),
+                ("stem.0.bias", _FakeParam(1, "stem_b")),
+                ("head.fc.weight", _FakeParam(2, "head_w")),
+                ("head.fc.bias", _FakeParam(1, "head_b")),
+                ("head.norm.weight", _FakeParam(1, "head_n")),
+            ]
+
+        def named_parameters(self) -> list[tuple[str, _FakeParam]]:
+            return self._params
+
+    groups = _build_optimizer_param_groups(
+        _FakeModel(), backbone_lr=3e-5, head_lr=3e-4, weight_decay=1e-2
+    )
+    by_name: dict[str, tuple[float, float]] = {}
+    for g in groups:
+        for p in g["params"]:
+            by_name[p.name] = (g["lr"], g["weight_decay"])
+
+    assert by_name["fc1"] == (3e-5, 1e-2)
+    assert by_name["fc2"] == (3e-5, 1e-2)
+    assert by_name["grn"] == (3e-5, 0.0)
+    assert by_name["bnorm"] == (3e-5, 0.0)
+    assert by_name["stem_b"] == (3e-5, 0.0)
+    assert by_name["head_w"] == (3e-4, 1e-2)
+    assert by_name["head_b"] == (3e-4, 0.0)
+    assert by_name["head_n"] == (3e-4, 0.0)

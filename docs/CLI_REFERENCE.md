@@ -162,7 +162,7 @@ dermatofusion train-convnext \
 - `--dedup-audit` *(Path, défaut `None`)*, `--sync-dir` *(Path, défaut `None`)*, `--folds` *(str..., défaut `None`)*.
 - `--model-name` *(str, défaut `convnextv2_base.fcmae_ft_in22k_in1k_384`)*, `--img-size` *(int, défaut `384`)*.
 - `--epochs` *(int, défaut `6`)*, `--batch-size` *(int, défaut `16`)*, `--grad-accum` *(int, défaut `2`)*.
-- `--backbone-lr` *(float, défaut `1e-4`)*, `--head-lr` *(float, défaut `5e-4`)*.
+- `--backbone-lr` *(float, défaut `3e-5`)*, `--head-lr` *(float, défaut `3e-4`)*.
 - `--precision` (`auto` | `bf16` | `fp16` | `fp32`, défaut `auto`), `--num-workers` *(int, défaut `2`)*.
 - `--grad-checkpointing / --no-grad-checkpointing` *(défaut `True`)*, `--resume / --no-resume` *(défaut `True`)*, `--export-onnx / --no-export-onnx` *(défaut `True`)*.
 - `--max-train-samples`, `--max-test-samples` *(int, défaut `None`)*.

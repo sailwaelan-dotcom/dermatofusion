@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import math
 import os
 import shutil
 import tarfile
@@ -46,8 +47,8 @@ class ConvNeXtTrainConfig(BaseModel):
     epochs: int = 6
     batch_size: int = 16
     grad_accum_steps: int = 2
-    backbone_lr: float = 1e-4
-    head_lr: float = 5e-4
+    backbone_lr: float = 3e-5
+    head_lr: float = 3e-4
     weight_decay: float = 1e-2
     grad_checkpointing: bool = True
     precision: Literal["auto", "bf16", "fp16", "fp32"] = "auto"
@@ -204,6 +205,44 @@ def _make_tar_dataset_class(torch_mod: Any) -> type[Any]:
                     pass
 
     return _TarImageDataset
+
+
+def _build_optimizer_param_groups(
+    model: Any,
+    *,
+    backbone_lr: float,
+    head_lr: float,
+    weight_decay: float,
+) -> list[dict[str, Any]]:
+    """Separate head vs backbone and decay vs no-decay parameter groups safely."""
+    body_decay: list[Any] = []
+    body_no_decay: list[Any] = []
+    head_decay: list[Any] = []
+    head_no_decay: list[Any] = []
+    for pname, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        is_head = pname.startswith("head.") or pname in {"fc.weight", "fc.bias"}
+        no_decay = (
+            getattr(param, "ndim", 2) <= 1
+            or pname.endswith(".bias")
+            or "norm" in pname
+            or "grn" in pname
+        )
+        if is_head:
+            (head_no_decay if no_decay else head_decay).append(param)
+        else:
+            (body_no_decay if no_decay else body_decay).append(param)
+    groups: list[dict[str, Any]] = []
+    for params, lr, wd in (
+        (body_decay, backbone_lr, weight_decay),
+        (body_no_decay, backbone_lr, 0.0),
+        (head_decay, head_lr, weight_decay),
+        (head_no_decay, head_lr, 0.0),
+    ):
+        if params:
+            groups.append({"params": params, "lr": lr, "weight_decay": wd})
+    return groups
 
 
 def _predict_loader(
@@ -385,28 +424,37 @@ def train_convnext_folds(
             model.set_grad_checkpointing(True)
         model.to(eff_device)
 
-        head_params, body_params = [], []
-        for pname, param in model.named_parameters():
-            if not param.requires_grad:
-                continue
-            if "head" in pname or "fc" in pname:
-                head_params.append(param)
-            else:
-                body_params.append(param)
-        optimizer = torch_mod.optim.AdamW(
-            [
-                {"params": body_params, "lr": cfg.backbone_lr},
-                {"params": head_params, "lr": cfg.head_lr},
-            ],
-            weight_decay=cfg.weight_decay,
-        )
-        scheduler = torch_mod.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(1, cfg.epochs)
-        )
         n_pos = max(1, sum(lbl for _, lbl in tr_items))
         n_neg = max(1, len(tr_items) - n_pos)
-        pos_w = torch_mod.tensor([min(10.0, n_neg / n_pos)], device=eff_device)
+        pos_w_val = min(5.0, math.sqrt(n_neg / n_pos))
+        pos_w = torch_mod.tensor([pos_w_val], device=eff_device)
         criterion = torch_mod.nn.BCEWithLogitsLoss(pos_weight=pos_w)
+
+        head_fc = getattr(getattr(model, "head", None), "fc", None)
+        if head_fc is not None and getattr(head_fc, "bias", None) is not None:
+            prior_logit = math.log(max(1e-4, (pos_w_val * n_pos) / max(1, n_neg)))
+            torch_mod.nn.init.constant_(head_fc.bias, prior_logit)
+
+        optimizer = torch_mod.optim.AdamW(
+            _build_optimizer_param_groups(
+                model,
+                backbone_lr=cfg.backbone_lr,
+                head_lr=cfg.head_lr,
+                weight_decay=cfg.weight_decay,
+            )
+        )
+        opt_steps_per_epoch = math.ceil(len(tr_loader) / max(1, cfg.grad_accum_steps))
+        total_opt_steps = max(1, cfg.epochs * opt_steps_per_epoch)
+        warmup_steps = max(1, int(0.05 * total_opt_steps))
+
+        def _lr_lambda(opt_step: int) -> float:
+            if opt_step < warmup_steps:
+                return 0.05 + 0.95 * (opt_step / warmup_steps)
+            progress = (opt_step - warmup_steps) / max(1, total_opt_steps - warmup_steps)
+            progress = min(1.0, max(0.0, progress))
+            return 0.05 + 0.475 * (1.0 + math.cos(math.pi * progress))
+
+        scheduler = torch_mod.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
         start_epoch = 0
         best_val_auc = -1.0
@@ -439,6 +487,7 @@ def train_convnext_folds(
                 if step % max(1, cfg.grad_accum_steps) == 0 or step == len(tr_loader):
                     torch_mod.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     optimizer.step()
+                    scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                 if step % 250 == 0 or step == len(tr_loader):
                     print(
@@ -447,7 +496,6 @@ def train_convnext_folds(
                         f"({time.monotonic() - t0:.1f}s)",
                         flush=True,
                     )
-            scheduler.step()
 
             val_probs = _predict_loader(model, va_loader, torch_mod, eff_device, amp_dtype)
             val_auc = safe_auroc(y_va, val_probs)
