@@ -393,3 +393,118 @@ def test_phase1_probes_end_to_end_and_cli(tmp_path: Path) -> None:
     )
     cli_rep = json.loads((cli_out / "phase1_probe_report.json").read_text(encoding="utf-8"))
     assert cli_rep["gate_verdict"]["decision"] == "PASS"
+
+
+def test_phase1_subcohort_stratification_exposes_simpsons_paradox(tmp_path: Path) -> None:
+    """Stratified sub-cohort reporting separates MEL-SELF mobile vs RPA clinical holdouts."""
+    rng = np.random.default_rng(123)
+    records: list[ISICRecord] = []
+    # Train on mskcc (40 records), holdout on sydney_rpa mixing MEL-SELF (coll 485) & RPA (coll 215)
+    for i in range(40):
+        is_mal = (i % 2) == 0
+        records.append(
+            ISICRecord(
+                isic_id=f"ISIC_TR_{i:03d}",
+                hospital_cluster="mskcc",
+                attribution="Memorial Sloan Kettering Cancer Center",
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                diagnosis_confirm_type="histopathology",
+                fine_class=DiagnosisClass.MELANOMA if is_mal else DiagnosisClass.NEVUS,
+                binary_malignant=is_mal,
+                is_melanoma=is_mal,
+                is_hard_benign_mimic=(not is_mal),
+                age_approx=65.0 if is_mal else 35.0,
+                sex="male" if is_mal else "female",
+                anatom_site="trunk",
+            )
+        )
+    for i in range(16):
+        is_mal = i < 4
+        records.append(
+            ISICRecord(
+                isic_id=f"ISIC_MS_{i:03d}",
+                hospital_cluster="sydney_rpa",
+                attribution="MEL-SELF Trial",
+                source_collection_ids=[485],
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                diagnosis_confirm_type="single image expert consensus",
+                fine_class=DiagnosisClass.MELANOMA if is_mal else DiagnosisClass.NEVUS,
+                binary_malignant=is_mal,
+                is_melanoma=is_mal,
+                age_approx=60.0 if is_mal else 58.0,
+                sex="male",
+                anatom_site="trunk",
+            )
+        )
+    for i in range(16):
+        is_mal = i < 10
+        records.append(
+            ISICRecord(
+                isic_id=f"ISIC_RPA_{i:03d}",
+                hospital_cluster="sydney_rpa",
+                attribution="Sydney Melanoma Diagnostic Center at Royal Prince Alfred Hospital",
+                source_collection_ids=[215],
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                diagnosis_confirm_type="histopathology",
+                fine_class=DiagnosisClass.MELANOMA if is_mal else DiagnosisClass.NEVUS,
+                binary_malignant=is_mal,
+                is_melanoma=is_mal,
+                is_hard_benign_mimic=(not is_mal),
+                age_approx=55.0 if is_mal else 48.0,
+                sex="female",
+                anatom_site="trunk",
+            )
+        )
+
+    shards_dir = tmp_path / "shards"
+    build_webdataset_shards(
+        records,
+        lambda r: Image.new(
+            "RGB",
+            (32, 32),
+            (220, 40, 40) if r.binary_malignant else (40, 40, 220),
+        ),
+        shards_dir,
+        max_samples_per_shard=100,
+    )
+
+    class _ColorEncoder:
+        def __init__(self) -> None:
+            self.spec = get_backbone_entry("dinov2_large_reg4")
+            self.model_id = self.spec.default_model_id
+            self.img_size = self.spec.default_img_size
+
+        def encode_pil_batch(self, images: list[Image.Image]) -> np.ndarray:
+            arr = np.zeros((len(images), 12), dtype=np.float32)
+            for idx, img in enumerate(images):
+                px = np.asarray(img, dtype=np.float32)
+                arr[idx, 0] = float(px[:, :, 0].mean() - px[:, :, 2].mean()) / 255.0
+                arr[idx, 1:] = rng.normal(0.0, 0.05, size=11)
+            return arr
+
+    emb_dir = tmp_path / "emb_d2"
+    extract_embeddings_from_shards(shards_dir, _ColorEncoder(), emb_dir)
+    comm_plus = load_track_config(Path("configs/tracks/commercial_plus.yaml"))
+    unique_recs, dedup_audit = deduplicate_records(records, phash_max_hamming=-1)
+    split_manifest = build_leakage_free_splits(unique_recs, dedup_audit, comm_plus)
+
+    report = run_phase1_probe_evaluation(
+        unique_recs,
+        split_manifest,
+        emb_dir,
+        comm_plus,
+        probe_type="logistic",
+        dedup_audit=dedup_audit,
+        n_bootstrap=20,
+        min_subcohort_samples=6,
+    )
+    sydney_fold = next(f for f in report.folds if f.holdout_site == "sydney_rpa")
+    sub_names = {sc.subcohort_name for sc in sydney_fold.subcohorts}
+    assert sub_names == {"mel_self_mobile", "sydney_rpa_clinical"}
+
+    out_dir = tmp_path / "rep_subcohort"
+    save_phase1_probe_report(report, out_dir)
+    md_text = (out_dir / "phase1_probe_report.md").read_text(encoding="utf-8")
+    assert "Stratified Sub-Cohorts" in md_text
+    assert "mel_self_mobile" in md_text
+    assert "sydney_rpa_clinical" in md_text

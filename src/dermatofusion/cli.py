@@ -400,8 +400,8 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: 2 when --embeddings is set, -1 provisional L1+L2 when omitted)."
         ),
     )
-    p_spl.add_argument("--phash-confirm-cosine", type=float, default=0.90)
-    p_spl.add_argument("--embedding-min-cosine", type=float, default=0.95)
+    p_spl.add_argument("--phash-confirm-cosine", type=float, default=0.96)
+    p_spl.add_argument("--embedding-min-cosine", type=float, default=0.985)
     p_spl.add_argument("--max-visual-merge-size", type=int, default=1000)
     p_spl.add_argument("--output-dir", type=Path, required=True)
     p_spl.set_defaults(func=_cmd_audit_splits)

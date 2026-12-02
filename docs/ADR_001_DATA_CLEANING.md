@@ -88,7 +88,7 @@ Preuve mesurée sur des paires exactes `hamming = 0` inter-hôpitaux (`shards_ma
 
 ### Décision architecturale
 1. **Sans `--embeddings` (Phase 0 CPU)** : le CLI `audit-splits` bascule par défaut sur `phash_max_hamming = -1` (niveaux L1+L2 uniquement, avertissement explicite) afin de produire des splits provisoires propres sans détruire `6,6 %` à `26,7 %` de la cohorte par faux positifs DCT.
-2. **Avec `--embeddings` (Phase 1 GPU)** : `audit-splits --embeddings dinov2_large_reg4` réactive automatiquement `phash_max_hamming = 2` **couplé à la confirmation cosinus DINOv2 (`phash_confirm_cosine >= 0.90`)** et au Niveau 4 (`embedding_min_cosine >= 0.95`), conservant les vrais doublons haute entropie (`r = 0,98`) tout en rejetant 100 % des collisions de symétrie radiale.
+2. **Avec `--embeddings` (Phase 1 GPU)** : `audit-splits --embeddings dinov2_large_reg4` réactive automatiquement `phash_max_hamming = 2` **couplé à la confirmation cosinus DINOv2 calibrée (`phash_confirm_cosine >= 0.96`)** et au Niveau 4 (`embedding_min_cosine >= 0.985`), conservant les vrais doublons haute entropie (`r = 0,98`, `cos = 0,9897`) tout en rejetant 100 % des collisions de symétrie radiale et de l'anisotropie DINOv2.
 
 ---
 
@@ -131,9 +131,46 @@ Mesuré après correction complète sur les splits provisoires L1+L2 (LightGBM, 
 
 ---
 
-## 7. Risques résiduels & Checklist de verrouillage Phase 1 GPU
+## 7. Décision 6 — Calibration empirique du seuil cosinus DINOv2-Large-Reg4 (`0,985` / `0,96`)
 
-Les artefacts actuels sur Google Drive (`registry.parquet`, `102` `.tar` shards SHA-256 vérifiés, `shards_manifest.parquet`) sont **prêts pour l'extraction GPU Colab**. Toutefois, les splits restent **provisoires** jusqu'à exécution des 3 contrôles suivants en Phase 1 :
-1. **Verrouiller la dédup 4 niveaux (`l4_links`)** : exécuter `audit-splits --embeddings dinov2_large_reg4` et inspecter `skipped_percolation_links` ainsi que `quarantined_cross_site_groups` (qui devraient rester faibles une fois la confirmation cosinus `>= 0.90` active).
-2. **Contrôler `imperial_derm12345` (`12 345` images)** : cette cohorte ne contient que des bénins cliniques (`clinical_benign_only_no_biopsied_benign`) ; elle reste strictement confinée au `train_pool` mais son effet sur la calibration (`T >= 1.0`) sera vérifié hors-fold.
+### Anomalie détectée en Phase 1 sur l'anisotropie DINOv2
+Sur `dinov2_large_reg4` (`152 944 × 1024`), un échantillonnage aléatoire inter-hôpitaux (`4 000` images) montre une forte anisotropie en dermoscopie : médiane inter-hôpitaux à **`0,6798`** et 99e centile à **`0,9001`** (`99,99e` centile à `0,9492`). En conséquence :
+- le seuil naïf `embedding_min_cosine = 0.95` + `phash_confirm_cosine = 0.90` déclenche une **deuxième transition de percolation** : **`2 576 277` arêtes bloquées** au plafond `max_visual_merge_size = 1000` et **`82 074` images (`53,7 %` du dataset)** mises en quarantaine sur `research_sota` ;
+- inversement, le doublon exact cross-collection prouvé (`ISIC_0033999` Vienna ↔ `ISIC_0253805` IDS BALD) atteint **`cos = 0,98968`**, tandis que le faux positif DCT exact `ISIC_2670475` ↔ `ISIC_4676156` est à `cos = 0,88950`.
+
+### Balayage empirique complet sur 152 944 images (`L2 + L4`)
+
+| Seuil `embedding_min_cosine` | Arêtes brutes | Arêtes inter-hôpitaux | Fusions L4 | Arêtes bloquées (`skipped`) | Taille max groupe | Groupes cross-sites | Images en quarantaine |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `0,950` *(ancien défaut)* | — | — | `8 693` | `2 576 277` | `1 000` | `146` | **`82 074` (`53,7 %`)** |
+| `0,975` | `15 245` | `202` | `1 450` | `3 415` | `1 000` | `40` | `21 131` (`13,82 %`) |
+| `0,980` | `6 661` | `15` | `1 026` | `145` | `994` | `11` | `3 576` (`2,34 %`) |
+| **`0,985` *(calibré)*** | **`3 632`** | **`7`** | **`861`** | **`0`** | **`906`** | **`5`** | **`19` (`0,01 %`)** |
+| `0,990` | `2 273` | `2` | `754` | `0` | `906` | `2` | `9` (`0,01 %`) |
+
+À **`0,985`**, les `7` arêtes inter-hôpitaux capturées sont toutes des doublons authentiques `vienna_queensland_milk ↔ ids_bald_acral` (`cos` entre `0,9864` et `0,9921`), avec **`0` arête bloquée** par percolation et **`99,99 %`** du dataset conservé.
+
+---
+
+## 8. Décision 7 — Audit du Paradoxe de Simpson sur `sydney_rpa` (`MEL-SELF` vs `RPA Hospital`)
+
+Lors de l'évaluation Phase 1 sur `dinov2_large_reg4`, le fold `holdout_sydney_rpa` affichait un `MetadataOnlyBaseline AUROC = 0,3805` (pire que le hasard) et une dégradation en fusion tardive (`0,6448 → 0,5843`). L'audit stratifié des `3 185` (`commercial_osi`) / `4 699` (`research_sota`) images de test a révélé un **paradoxe de Simpson** :
+
+1. **Modalités hétérogènes dans le même cluster d'isolation** :
+   - **`MEL-SELF` (`coll 485`, télédermoscopie smartphone patient)** : `2 998` images dont seulement `27` malins (`0,9 %`), âge moyen bénins `58,3 ans`, `clin_size_long_diam_mm` manquant à `99,9 %` (`3 / 2 998`). AUROC séparée (`commercial_osi` / `research_sota`) : Vision `0,7284` / `0,7977`, Métadonnées `0,6666` / `0,5829`.
+   - **`Sydney RPA Hospital` (`coll 215` + `70`/`68`, dermoscopie clinique)** : `187` images en OSI (`75` malins = `40,1 %`, dont `85 %` de `Melanoma in situ`, diamètre médian `4,9 mm` renseigné à `100 %`, âge moyen malins `55,7 ans < 58,3 ans` des bénins `MEL-SELF`). AUROC séparée (`commercial_osi`) : Vision `0,6506`, Métadonnées `0,6634`. En `research_sota`, `1 188` bénins supplémentaires proviennent d'un suivi sériel (`serial imaging showing no change`).
+2. **Effet de mélange** : prises séparément, les métadonnées scorent `0,66` sur chaque sous-cohorte ; agrégées, elles classent les petits malins plus jeunes de `RPA Hospital` sous les bénins plus âgés sans diamètre de `MEL-SELF` → `0,3805`.
+3. **Décision** : conserver `MEL-SELF` et `Sydney RPA Hospital` réunis dans le même bloc d'isolation `sydney_rpa` (zéro fuite patient), et ajouter dans [probes.py](../src/dermatofusion/phase1/probes.py) la stratification automatique par sous-cohorte (`SubCohortPhase1Result`) dans chaque rapport Phase 1 dès qu'un holdout combine `>= 2` sous-cohortes.
+4. **Effet de Simpson inverse détecté sur `mskcc` et `vienna_queensland_milk`** : sur les splits Niveau 4 calibrés (`l3_links = 932`, `l4_links = 44`, `skipped_percolation = 2`, `quarantined = 5` en `research_sota` / `0` en `commercial_*`), la stratification révèle le biais symétrique (inflationnaire) sur les gros clusters multi-études :
+   - `commercial_osi` / `mskcc` (`0,8810` agrégé) = `mskcc` ISIC 2020 (`0,8175`, `3,0 %` malins) + `Anonymous` `MSK-1..5` (`0,7333`, `37,8 %` malins) ;
+   - `research_sota` / `mskcc` (`0,9041` agrégé) = `0,8457` + `0,7944` ;
+   - `research_sota` / `vienna_queensland_milk` (`0,9634` agrégé) = `queensland` (`0,7359`, `0,05 %` malins) + `MILK` (`0,9002`, `34,7 %` malins) + `vienna` (`0,8884`, `1,4 %` malins) ;
+   - `research_sota` / `sydney_rpa` (`0,6693` agrégé) = `mel_self_mobile` (`0,7862`, `100 %` sensibilité) + `sydney_rpa_clinical` (`0,7259`).
+
+---
+
+## 9. Risques résiduels & Checklist de verrouillage Phase 1/2
+
+1. **Extraction GPU restante (`medsiglip_448` shards `25..102/102` + `dermlip`)** : `dinov2_large_reg4` est complet (`152 944 × 1024`), permettant le verrouillage Niveau 4 ; les `78` shards restants de `medsiglip_448` et `dermlip` restent à extraire sur GPU `SM >= 8.0`.
+2. **Contrôler `imperial_derm12345` (`12 345` images)** : cette cohorte ne contient que des bénins cliniques (`clinical_benign_only_no_biopsied_benign`) ; elle reste strictement confinée au `train_pool` mais son effet sur la calibration (`T >= 1.0`) est suivi hors-fold.
 3. **Benchmark OOD non-skin externe** : la Policy Gate `ood_non_skin_min_abstention_rate == 1.0` exige de fournir `--ood-embeddings` sur un vrai jeu d'images non cutanées en Phase 1/2 pour valider `PASS`.

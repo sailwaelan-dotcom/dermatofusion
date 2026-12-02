@@ -94,7 +94,9 @@ def test_four_level_dedup_and_leakage_free_splits() -> None:
     idx7 = next(i for i, r in enumerate(unique) if r.isic_id == "ISIC_007")
     emb[idx7] = emb[idx6]
 
-    unique, audit = deduplicate_records(records, embeddings=emb, embedding_min_cosine=0.95)
+    unique, audit = deduplicate_records(
+        records, embeddings=emb, phash_confirm_cosine=0.90, embedding_min_cosine=0.95
+    )
     assert audit.level1_exact_merges == 1
     assert audit.collection_overlaps == {"163<->294": 1}
     assert audit.level2_patient_lesion_links >= 1
@@ -223,3 +225,32 @@ def test_cross_site_quarantine_blocks_named_train_pool_in_eval_holdout() -> None
             assert set(fold.test_isic_ids) == {"ISIC_MA1", "ISIC_MA2"}
             for iid in fold.test_isic_ids:
                 assert by_id[iid].hospital_cluster in {"mskcc", "anonymous"}
+
+
+def test_dedup_calibrated_defaults_reject_anisotropic_false_positives() -> None:
+    """Default 0.96 / 0.985 thresholds reject anisotropic 0.95 collisions and merge 0.99."""
+    records = [
+        _make_rec("ISIC_ANISO_1", "vienna_queensland_milk", phash64=0x3333CCCC3333CC33),
+        _make_rec("ISIC_ANISO_2", "mskcc", phash64=0x3333CCCC3333CC33),
+        _make_rec("ISIC_TRUE_1", "vienna_queensland_milk", phash64=0x79CA0E8BF30B823D),
+        _make_rec("ISIC_TRUE_2", "ids_bald_acral", phash64=0x79CA0E8BF30B823D),
+    ]
+    rng = np.random.default_rng(17)
+    emb = rng.normal(size=(4, 32)).astype(np.float32)
+    e0 = emb[0] / np.linalg.norm(emb[0])
+    orth = emb[1] - np.dot(emb[1], e0) * e0
+    orth /= np.linalg.norm(orth)
+    emb[0] = e0
+    emb[1] = 0.95 * e0 + np.sqrt(1.0 - 0.95**2) * orth
+
+    e2 = emb[2] / np.linalg.norm(emb[2])
+    orth2 = emb[3] - np.dot(emb[3], e2) * e2
+    orth2 /= np.linalg.norm(orth2)
+    emb[2] = e2
+    emb[3] = 0.99 * e2 + np.sqrt(1.0 - 0.99**2) * orth2
+
+    _, audit = deduplicate_records(records, embeddings=emb)
+    assert audit.group_id_by_isic["ISIC_ANISO_1"] != audit.group_id_by_isic["ISIC_ANISO_2"]
+    assert audit.group_id_by_isic["ISIC_TRUE_1"] == audit.group_id_by_isic["ISIC_TRUE_2"]
+    assert audit.level3_phash_links == 1
+    assert audit.level4_embedding_links == 0

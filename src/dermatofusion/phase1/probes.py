@@ -68,6 +68,21 @@ from dermatofusion.provenance import (
 ProbeType = Literal["logistic", "mlp", "lgbm"]
 
 
+class SubCohortPhase1Result(BaseModel):
+    """Stratified Phase 1 evaluation metrics for a distinct sub-cohort within a holdout fold."""
+
+    subcohort_name: str
+    n_test_binary: int
+    n_test_malignant: int
+    vision_auroc: float | None = None
+    metadata_auroc: float | None = None
+    fusion_auroc: float | None = None
+    auroc_gain_over_metadata: float | None = None
+    ood_abstention_rate: float | None = None
+    malignant_sensitivity: float | None = None
+    green_specificity: float | None = None
+
+
 class FoldPhase1Result(BaseModel):
     """Out-of-fold / external-site Phase 1 evaluation metrics for one split fold."""
 
@@ -101,6 +116,7 @@ class FoldPhase1Result(BaseModel):
     ood: OODBenchmarkReport | None = None
     cbr: CBRMetrics | None = None
     atomic_failsafe_no_silent_green: bool = True
+    subcohorts: list[SubCohortPhase1Result] = Field(default_factory=list)
     note: str | None = None
 
 
@@ -295,6 +311,86 @@ def _safe_subset_auroc(
     return round(safe_auroc(y_sub, scores[mask]), 6)
 
 
+def _resolve_subcohort_name(rec: ISICRecord) -> str:
+    """Resolve a deterministic acquisition/institution sub-cohort label for Simpson's audit."""
+    attr = (rec.attribution or "").strip().lower()
+    colls = set(rec.source_collection_ids)
+    if "mel-self" in attr or 485 in colls:
+        return "mel_self_mobile"
+    if "royal prince alfred" in attr or "sydney melanoma" in attr or 215 in colls:
+        return "sydney_rpa_clinical"
+    if "vienna" in attr or "viendir" in attr:
+        return "vienna"
+    if "queensland" in attr or "brisbane" in attr:
+        return "queensland"
+    if "hospital clinic" in attr or "barcelon" in attr:
+        return "barcelona"
+    if "memorial sloan" in attr or "mskcc" in attr:
+        return "mskcc"
+    if "buenos aires" in attr or "hiba" in attr:
+        return "hiba"
+    cleaned = (rec.attribution or "").strip()
+    return cleaned[:48] if cleaned else "unknown"
+
+
+def _evaluate_subcohorts(
+    te_isic_recs: Sequence[ISICRecord],
+    y_test: np.ndarray,
+    y_test_mel: np.ndarray,
+    test_vis_cal: np.ndarray,
+    test_meta_probs: np.ndarray,
+    test_fusion_probs: np.ndarray,
+    test_ood_abstain: np.ndarray,
+    tau_green_max: float,
+    *,
+    min_samples: int = 20,
+) -> list[SubCohortPhase1Result]:
+    """Stratify holdout metrics by sub-cohort when >= 2 qualifying sub-cohorts exist."""
+    buckets: dict[str, list[int]] = {}
+    for idx, rec in enumerate(te_isic_recs):
+        buckets.setdefault(_resolve_subcohort_name(rec), []).append(idx)
+
+    qualifying = [(name, idxs) for name, idxs in buckets.items() if len(idxs) >= min_samples]
+    if len(qualifying) < 2:
+        return []
+    qualifying.sort(key=lambda item: (-len(item[1]), item[0]))
+
+    results: list[SubCohortPhase1Result] = []
+    n_total = len(te_isic_recs)
+    for name, idxs in qualifying:
+        mask = np.zeros(n_total, dtype=bool)
+        mask[idxs] = True
+        vis_auc = _safe_subset_auroc(y_test, test_vis_cal, mask)
+        meta_auc = _safe_subset_auroc(y_test, test_meta_probs, mask)
+        fus_auc = _safe_subset_auroc(y_test, test_fusion_probs, mask)
+        gain = (
+            round(vis_auc - meta_auc, 6)
+            if vis_auc is not None and meta_auc is not None
+            else None
+        )
+        op_sub = evaluate_operating_point(
+            test_vis_cal[mask],
+            y_test[mask].astype(bool),
+            y_test_mel[mask],
+            tau_green_max,
+        )
+        results.append(
+            SubCohortPhase1Result(
+                subcohort_name=name,
+                n_test_binary=len(idxs),
+                n_test_malignant=int(np.sum(y_test[mask] == 1)),
+                vision_auroc=vis_auc,
+                metadata_auroc=meta_auc,
+                fusion_auroc=fus_auc,
+                auroc_gain_over_metadata=gain,
+                ood_abstention_rate=round(float(np.mean(test_ood_abstain[mask])), 6),
+                malignant_sensitivity=op_sub["malignant_sensitivity"],
+                green_specificity=op_sub["green_specificity"],
+            )
+        )
+    return results
+
+
 def _audit_atomic_failsafe(
     test_ids: Sequence[str],
     cal_probs: np.ndarray,
@@ -445,6 +541,7 @@ def run_phase1_probe_evaluation(
     n_bootstrap: int = 500,
     inner_folds: int = 3,
     cbr_top_k: int = 5,
+    min_subcohort_samples: int = 20,
     seed: int = 42,
     artifacts_dir: Path | None = None,
 ) -> Phase1ProbeReport:
@@ -649,6 +746,17 @@ def run_phase1_probe_evaluation(
             cal_summary.temperature,
             test_ood_abstain,
         )
+        subcohort_results = _evaluate_subcohorts(
+            te_isic_recs,
+            y_test,
+            y_test_mel,
+            test_vis_cal,
+            test_meta_probs,
+            test_fusion_probs,
+            test_ood_abstain,
+            thr_summary.tau_green_max,
+            min_samples=min_subcohort_samples,
+        )
 
         if artifacts_dir is not None:
             _save_fold_predictions(
@@ -700,6 +808,7 @@ def run_phase1_probe_evaluation(
                 ood=ood_report,
                 cbr=cbr_metrics,
                 atomic_failsafe_no_silent_green=failsafe_ok,
+                subcohorts=subcohort_results,
             )
         )
 
@@ -853,6 +962,43 @@ def save_phase1_probe_report(report: Phase1ProbeReport, output_dir: Path) -> Non
             f"{f.metadata_auroc:.4f} | {f.auroc_gain_over_metadata:+.4f} (p={dp:.2e}) | "
             f"{hb} | {op_str} | {cbr_str} |"
         )
+
+    if any(f.subcohorts for f in report.folds):
+        lines.extend(
+            [
+                "",
+                "## Stratified Sub-Cohorts (Simpson's Paradox Audit)",
+                "",
+                "| Holdout Site | Sub-Cohort | n_test (mal) | Vision AUROC | Meta AUROC | "
+                "Gain | Fusion AUROC | OOD Abstain | Mal Sens / Green Spec |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for f in report.folds:
+            for sc in f.subcohorts:
+                v_str = f"{sc.vision_auroc:.4f}" if sc.vision_auroc is not None else "N/A"
+                m_str = f"{sc.metadata_auroc:.4f}" if sc.metadata_auroc is not None else "N/A"
+                g_str = (
+                    f"{sc.auroc_gain_over_metadata:+.4f}"
+                    if sc.auroc_gain_over_metadata is not None
+                    else "N/A"
+                )
+                fu_str = f"{sc.fusion_auroc:.4f}" if sc.fusion_auroc is not None else "N/A"
+                ood_str = (
+                    f"{sc.ood_abstention_rate:.1%}"
+                    if sc.ood_abstention_rate is not None
+                    else "N/A"
+                )
+                ms_str = (
+                    f"{sc.malignant_sensitivity:.1%} / {sc.green_specificity:.1%}"
+                    if sc.malignant_sensitivity is not None and sc.green_specificity is not None
+                    else "N/A"
+                )
+                lines.append(
+                    f"| {f.holdout_site} | {sc.subcohort_name} | {sc.n_test_binary} "
+                    f"({sc.n_test_malignant}) | {v_str} | {m_str} | {g_str} | {fu_str} | "
+                    f"{ood_str} | {ms_str} |"
+                )
 
     if report.gate_verdict is not None:
         lines.extend(
