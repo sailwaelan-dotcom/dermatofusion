@@ -61,6 +61,7 @@ Tout échantillon `UNKNOWN_FORBIDDEN` est rejeté sur **toutes** les pistes. Sur
 | Clé catalogue (`BACKBONE_CATALOG`) | Backend | ID par défaut | Params (vision / total) | Disque (FP32) | Dim. embedding | Résolution | VRAM (`bs=64`, AMP) |
 |---|---|---|---|---|---|---|---|
 | `dinov2_large_reg4` | `timm` | `vit_large_patch14_reg4_dinov2.lvd142m` | 304 M / 304 M | ~1,22 Go | 1024 | 518 px *(ou 336 px)* | ~6–9 Go *(518)* · ~3–4 Go *(336)* |
+| `eva02_large` | `timm` | `eva02_large_patch14_448.mim_m38m_ft_in22k_in1k` | 305 M / 305 M | ~1,22 Go | 1024 | 448 px | ~6–9 Go |
 | `dinov3_large` | `transformers_vit` | `facebook/dinov3-vitl16-pretrain-lvd1689m` | ~303 M / ~303 M | ~1,21 Go | 1024 | 224 px | ~3–4 Go |
 | `medsiglip_448` | `transformers_siglip` | `google/medsiglip-448` | 400 M / ~878 M | ~1,76 Go | 1152 | 448 px | ~6–9 Go |
 | `dermlip` | `open_clip` | `hf-hub:redlessone/DermLIP_PanDerm-base-w-PubMed-256` | 86 M / ~196 M | ~780 Mo | 512 | 224 px | ~2–3 Go |

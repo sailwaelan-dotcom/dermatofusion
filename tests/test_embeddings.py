@@ -86,9 +86,10 @@ def test_backbone_catalog_and_track_filtering() -> None:
     plus = load_track_config(Path("configs/tracks/commercial_plus.yaml"))
     res = load_track_config(Path("configs/tracks/research_sota.yaml"))
 
-    assert [b.key for b in list_backbones_for_track(osi)] == ["dinov2_large_reg4"]
+    assert {b.key for b in list_backbones_for_track(osi)} == {"dinov2_large_reg4", "eva02_large"}
     assert {b.key for b in list_backbones_for_track(plus)} == {
         "dinov2_large_reg4",
+        "eva02_large",
         "dinov3_large",
         "medsiglip_448",
     }

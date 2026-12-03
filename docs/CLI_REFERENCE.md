@@ -68,7 +68,7 @@ dermatofusion extract-embeddings \
 ```
 
 - `--shards-dir` *(Path, requis)* : répertoire contenant les `.tar` et `shards_index.json`.
-- `--backbone` *(requis)* : `dinov2_large_reg4`, `dinov3_large`, `medsiglip_448`, `panderm_large`, `dermlip`, `dermlip_vit_b16`.
+- `--backbone` *(requis)* : `dinov2_large_reg4`, `eva02_large`, `dinov3_large`, `medsiglip_448`, `panderm_large`, `dermlip`, `dermlip_vit_b16`.
 - `--output-dir` *(Path, requis)*, `--sync-dir` *(Path, défaut `None`)*.
 - `--track` *(Path, défaut `None`)* : YAML track pour filtrer les `license_tier` dès l'extraction et bloquer les poids interdits.
 - `--model-id` *(str, défaut `None`)* : surcharge de l'ID Hugging Face / `timm`.

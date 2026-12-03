@@ -75,7 +75,7 @@ MyDrive/dermatofusion/
    - Contrôle GPU (`SM >= 8.0`, alerte L4 `--img-size 336`), montage Drive et `HF_TOKEN` (`add_to_git_credential=False`).
    - Dépaquetage vérifié par SHA-256 de `src/dermatofusion-src.tar.gz` (`filter='data'`) ou repli `GITHUB_TOKEN`.
    - `rsync -ah --ignore-existing {DRIVE_ROOT}/shards/ /content/shards/` (indispensable pour la reprise multi-VM).
-   - Extraction résumable shard-par-shard + synchro Drive pour `dinov2_large_reg4`, `dinov3_large`, `medsiglip_448` et `dermlip`.
+   - Extraction résumable shard-par-shard + synchro Drive pour `dinov2_large_reg4`, `eva02_large`, `dinov3_large`, `medsiglip_448` et `dermlip`.
    - `audit-splits` Niveau 4 avec `--embeddings /content/embeddings/dinov2_large_reg4` sur les 3 tracks (`research_sota`, `commercial_plus`, `commercial_osi`) + sauvegarde immédiate sur Drive (`{DRIVE_ROOT}/splits/`).
    - *(Cellule 4 — CPU-bound, optionnelle sur A100 pour économiser les CU)* : `run-metadata-floor` et `run-phase1-probes` sur les 3 tracks, puis copie des rapports vers `{DRIVE_ROOT}/reports/`, `drive.flush_and_unmount()` et `runtime.unassign()`.
 

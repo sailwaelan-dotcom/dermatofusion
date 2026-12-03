@@ -44,6 +44,17 @@ BACKBONE_CATALOG: dict[str, BackboneCatalogEntry] = {
         gated=False,
         notes="Apache-2.0 ungated DINOv2-Large with 4 registers; Level-4 dedup + OOD + CBR.",
     ),
+    "eva02_large": BackboneCatalogEntry(
+        key="eva02_large",
+        backend="timm",
+        default_model_id="eva02_large_patch14_448.mim_m38m_ft_in22k_in1k",
+        weight_license=WeightLicense.MIT,
+        role="auxiliary_vit",
+        default_img_size=448,
+        expected_dim=1024,
+        gated=False,
+        notes="MIT ungated EVA-02-Large (448px); commercial_osi auxiliary ViT.",
+    ),
     "dinov3_large": BackboneCatalogEntry(
         key="dinov3_large",
         backend="transformers_vit",
