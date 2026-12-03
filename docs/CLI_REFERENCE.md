@@ -214,3 +214,59 @@ dermatofusion package-bundle \
 ```
 
 - `--bundle-dir`, `--track`, `--bundle-id`, `--fusion-report` *(requis)*, `--private-key`, `--generate-keys-dir`, `--output-key-pub` *(Path, optionnels)*.
+
+---
+
+## 12. `verify-surface` — Contrôle SHA-256 de la surface immuable
+Vérifie que les fichiers scellés (`policy_gates.yaml`, `metrics.py`, `provenance.py`, `resolver.py`, `dedup.py`, etc.) n'ont pas été altérés.
+
+```bash
+dermatofusion verify-surface \
+  --manifest configs/experiments/immutable_surface.json \
+  --root .
+```
+
+- `--manifest` *(Path, défaut `configs/experiments/immutable_surface.json`)*, `--root` *(Path, défaut `.`)*, `--require-data / --no-require-data` *(défaut `False`)*.
+
+---
+
+## 13. `eval-inner-candidate` — Évaluation interne Cross-Site (Palier 1 CPU)
+Évalue une stratégie post-hoc strictement dans `common_train_pool` (zéro chevauchement avec `mskcc`/`hiba`/`sydney_rpa`), en isolant les tuiles TBP et en appliquant l'objectif lexicographique + veto Paradoxe de Simpson.
+
+```bash
+dermatofusion eval-inner-candidate \
+  --registry data/registry.parquet \
+  --splits splits/splits_commercial_osi/split_manifest.json \
+  --track configs/tracks/commercial_osi.yaml \
+  --branch-oof cnn=reports/cnn_oof.parquet dinov2=reports/dinov2_oof.parquet \
+  --strategy oof_logistic_stack \
+  --output-dir outputs/inner_candidate
+```
+
+- `--registry`, `--splits`, `--track`, `--branch-oof` (`<name>=<path>`), `--output-dir` *(requis)*.
+- `--strategy` (`oof_logistic_stack` | `oof_logit_mean` | `fixed_weights`, défaut `oof_logistic_stack`), `--branch-weights` *(float, optionnel)*, `--exclude-tbp-sites` *(défaut `vienna_queensland_milk`)*, `--tbp-calibration-weight` *(float, défaut `0.0`)*, `--min-site-positives` *(int, défaut `20`)*, `--champion-report` *(Path, défaut `None`)*.
+
+---
+
+## 14. `ledger-status` — État de la campagne ML-Agentique
+Affiche le champion courant, les itérations Palier 1, les plateaux consécutifs, le quota restant sur les 3 promotions externes et l'état du circuit breaker.
+
+```bash
+dermatofusion ledger-status --ledger experiments/ledger.jsonl
+```
+
+- `--ledger` *(Path, défaut `experiments/ledger.jsonl`)*, `--max-tier1` *(int, défaut `5`)*, `--max-stalls` *(int, défaut `3`)*, `--max-external` *(int, défaut `3`)*.
+
+---
+
+## 15. `record-experiment` — Enregistrement audité dans `ledger.jsonl`
+Contrôle d'abord `verify_immutable_surface`, applique le quota de promotions externes, le circuit breaker et le verrou HITL, puis ajoute l'entrée en JSONL.
+
+```bash
+dermatofusion record-experiment \
+  --ledger experiments/ledger.jsonl \
+  --surface-manifest configs/experiments/immutable_surface.json \
+  --entry-json outputs/inner_candidate/ledger_entry.json
+```
+
+- `--entry-json` *(Path, requis)*, `--ledger` *(Path, défaut `experiments/ledger.jsonl`)*, `--surface-manifest` *(Path, défaut `configs/experiments/immutable_surface.json`)*, `--max-tier1` *(int, défaut `5`)*, `--max-stalls` *(int, défaut `3`)*, `--max-external` *(int, défaut `3`)*.

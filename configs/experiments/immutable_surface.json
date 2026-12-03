@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "entries": [
+    {
+      "path": "configs/gates/policy_gates.yaml",
+      "sha256": "90233f311ea34d1dae65256936c5c1ccd2704407da02e1c1cbe5ee40ef2c0bcb",
+      "required": true
+    },
+    {
+      "path": "configs/gates/reference_snapshots.json",
+      "sha256": "2838e6dd7e11d11378b9b18fc06aeefdf75c9bb91a0bd02cf8b7aa8832143ad9",
+      "required": true
+    },
+    {
+      "path": "configs/tracks/commercial_osi.yaml",
+      "sha256": "4a840e9f21123d0b29c97918e846554eb65f7f2cebc1d2e83762ad0c15096139",
+      "required": true
+    },
+    {
+      "path": "src/dermatofusion/eval/metrics.py",
+      "sha256": "8622a4761cf8b12afb55b820b0b55414f775d17909adbba3b2e5d1712dd9a3a8",
+      "required": true
+    },
+    {
+      "path": "src/dermatofusion/provenance.py",
+      "sha256": "88a7bcea8a7dddcc01e9c524aeaa955a7fdfad801cabb6f4f8ad6ed454a04eab",
+      "required": true
+    },
+    {
+      "path": "src/dermatofusion/decision/resolver.py",
+      "sha256": "93dfbaa6a847ffae2e41e413bece2929976fa29b444821e7cc5c048c32aac08e",
+      "required": true
+    },
+    {
+      "path": "src/dermatofusion/data/dedup.py",
+      "sha256": "ea13a2b35c4dedca49f54cf8eee8ae7484f83a2365c0e21097d44823b35a1f73",
+      "required": true
+    },
+    {
+      "path": "splits/splits_commercial_osi/split_manifest.json",
+      "sha256": "7109e746676c328944c91faebe512b93e1d80c1be56be647f381f74a26b49cb8",
+      "required": false
+    }
+  ]
+}

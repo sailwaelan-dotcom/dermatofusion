@@ -43,6 +43,15 @@ from dermatofusion.eval.metadata_baseline import (
     save_metadata_floor_report,
 )
 from dermatofusion.eval.metrics import evaluate_policy_gates, load_policy_gate_config
+from dermatofusion.experiments import (
+    CampaignPolicy,
+    ExperimentLedger,
+    InnerEvalSummary,
+    LedgerEntry,
+    run_inner_evaluation,
+    save_inner_eval_report,
+    verify_immutable_surface,
+)
 from dermatofusion.phase1.probes import (
     run_phase1_probe_evaluation,
     save_phase1_probe_report,
@@ -529,6 +538,110 @@ def _cmd_package_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify_surface(args: argparse.Namespace) -> int:
+    res = verify_immutable_surface(
+        args.manifest,
+        root=args.root,
+        require_optional=args.require_data,
+    )
+    if not res.passed:
+        print("IMMUTABLE SURFACE CHECK FAILED:")
+        for item in res.missing_required:
+            print(f"  - MISSING: {item}")
+        for item in res.mismatches:
+            print(f"  - HASH MISMATCH: {item}")
+        return 1
+    print(
+        f"ALL IMMUTABLE SURFACE GATES VERIFIED "
+        f"(checked={res.checked_count}, skipped_optional={len(res.skipped_optional)})."
+    )
+    return 0
+
+
+def _parse_branch_oof_specs(tokens: list[str]) -> dict[str, Path]:
+    specs: dict[str, Path] = {}
+    for tok in tokens:
+        if "=" not in tok:
+            raise ValueError(f"Expected <name>=<path> for --branch-oof, got '{tok}'.")
+        name, raw_path = tok.split("=", 1)
+        clean_name = name.strip()
+        if not clean_name or not raw_path.strip():
+            raise ValueError(f"Invalid --branch-oof spec: '{tok}'.")
+        specs[clean_name] = Path(raw_path.strip())
+    return specs
+
+
+def _cmd_eval_inner_candidate(args: argparse.Namespace) -> int:
+    records = parquet_to_records(args.registry)
+    manifest = load_split_manifest(args.splits)
+    track = load_track_config(args.track)
+    branch_paths = _parse_branch_oof_specs(args.branch_oof)
+
+    champion: InnerEvalSummary | None = None
+    if args.champion_report is not None:
+        raw = json.loads(args.champion_report.read_text(encoding="utf-8"))
+        champ_payload = raw["summary"] if "summary" in raw else raw
+        champion = InnerEvalSummary.model_validate(champ_payload)
+
+    summary = run_inner_evaluation(
+        records,
+        manifest,
+        track,
+        branch_paths,
+        strategy=args.strategy,
+        branch_weights=args.branch_weights,
+        exclude_tbp_sites=args.exclude_tbp_sites,
+        tbp_calibration_weight=args.tbp_calibration_weight,
+        min_site_positives=args.min_site_positives,
+    )
+    json_path, md_path, decision = save_inner_eval_report(
+        summary,
+        args.output_dir,
+        champion=champion,
+    )
+    print(
+        f"Inner Eval ({summary.track_id} / {summary.strategy}): "
+        f"macro={summary.inner_macro_auroc:.4f}, "
+        f"hard_biopsy={summary.inner_hard_biopsy_auroc:.4f}, "
+        f"worst_green_spec={summary.inner_worst_site_green_spec:.4f} -> "
+        f"{decision.decision} (score={decision.score:.6f}, vetoes={decision.veto_reasons})"
+    )
+    print(f"Saved: {json_path} & {md_path}")
+    return 0
+
+
+def _cmd_ledger_status(args: argparse.Namespace) -> int:
+    policy = CampaignPolicy(
+        max_tier1_iterations=args.max_tier1,
+        max_consecutive_stalls=args.max_stalls,
+        max_external_promotions=args.max_external,
+    )
+    status = ExperimentLedger(args.ledger).status(policy)
+    print(status.model_dump_json(indent=2))
+    return 0
+
+
+def _cmd_record_experiment(args: argparse.Namespace) -> int:
+    res = verify_immutable_surface(args.surface_manifest, root=Path("."))
+    if not res.passed:
+        print("Refusing to record experiment: immutable surface check failed.")
+        return 1
+    policy = CampaignPolicy(
+        max_tier1_iterations=args.max_tier1,
+        max_consecutive_stalls=args.max_stalls,
+        max_external_promotions=args.max_external,
+    )
+    entry = LedgerEntry.model_validate_json(args.entry_json.read_text(encoding="utf-8"))
+    status = ExperimentLedger(args.ledger).record_entry(entry, policy)
+    print(
+        f"Recorded '{entry.hypothesis.run_id}' ({entry.final_status}). "
+        f"Tier1={status.tier1_runs}/{policy.max_tier1_iterations}, "
+        f"Promotions={status.external_promotions_used}/{policy.max_external_promotions}, "
+        f"Champion={status.champion_run_id}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dermatofusion", description="DermaFusion CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -699,6 +812,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_pb.add_argument("--generate-keys-dir", type=Path, default=None)
     p_pb.add_argument("--output-key-pub", type=Path, default=None)
     p_pb.set_defaults(func=_cmd_package_bundle)
+
+    p_vs = sub.add_parser(
+        "verify-surface",
+        help="Verify SHA-256 integrity of the immutable evaluation and safety surface.",
+    )
+    p_vs.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("configs/experiments/immutable_surface.json"),
+    )
+    p_vs.add_argument("--root", type=Path, default=Path("."))
+    p_vs.add_argument("--require-data", action=argparse.BooleanOptionalAction, default=False)
+    p_vs.set_defaults(func=_cmd_verify_surface)
+
+    p_ei = sub.add_parser(
+        "eval-inner-candidate",
+        help="Evaluate a Tier-1 post-hoc strategy strictly inside common_train_pool.",
+    )
+    p_ei.add_argument("--registry", type=Path, required=True)
+    p_ei.add_argument("--splits", type=Path, required=True)
+    p_ei.add_argument("--track", type=Path, required=True)
+    p_ei.add_argument(
+        "--branch-oof",
+        nargs="+",
+        required=True,
+        help="Branch prediction parquets as <name>=<path>.",
+    )
+    p_ei.add_argument(
+        "--strategy",
+        choices=["oof_logistic_stack", "oof_logit_mean", "fixed_weights"],
+        default="oof_logistic_stack",
+    )
+    p_ei.add_argument("--branch-weights", type=float, nargs="*", default=None)
+    p_ei.add_argument(
+        "--exclude-tbp-sites",
+        nargs="*",
+        default=["vienna_queensland_milk"],
+    )
+    p_ei.add_argument("--tbp-calibration-weight", type=float, default=0.0)
+    p_ei.add_argument("--min-site-positives", type=int, default=20)
+    p_ei.add_argument("--champion-report", type=Path, default=None)
+    p_ei.add_argument("--output-dir", type=Path, required=True)
+    p_ei.set_defaults(func=_cmd_eval_inner_candidate)
+
+    p_ls = sub.add_parser(
+        "ledger-status",
+        help="Print current ML-agentic campaign status, champion, and remaining quotas.",
+    )
+    p_ls.add_argument("--ledger", type=Path, default=Path("experiments/ledger.jsonl"))
+    p_ls.add_argument("--max-tier1", type=int, default=5)
+    p_ls.add_argument("--max-stalls", type=int, default=3)
+    p_ls.add_argument("--max-external", type=int, default=3)
+    p_ls.set_defaults(func=_cmd_ledger_status)
+
+    p_re = sub.add_parser(
+        "record-experiment",
+        help="Verify immutable surface, enforce quotas/circuit-breaker, and append ledger entry.",
+    )
+    p_re.add_argument("--ledger", type=Path, default=Path("experiments/ledger.jsonl"))
+    p_re.add_argument(
+        "--surface-manifest",
+        type=Path,
+        default=Path("configs/experiments/immutable_surface.json"),
+    )
+    p_re.add_argument("--entry-json", type=Path, required=True)
+    p_re.add_argument("--max-tier1", type=int, default=5)
+    p_re.add_argument("--max-stalls", type=int, default=3)
+    p_re.add_argument("--max-external", type=int, default=3)
+    p_re.set_defaults(func=_cmd_record_experiment)
     return parser
 
 

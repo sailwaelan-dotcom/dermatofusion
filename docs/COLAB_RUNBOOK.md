@@ -98,3 +98,11 @@ Consulte `MyDrive/dermatofusion/reports/phase1_*/phase1_probe_report.md` :
 - **Erreur `401` / `403` / `gated repo` sur Hugging Face** : accepte la licence sur la page du modèle HF concerné et vérifie `HF_TOKEN` dans Colab Secrets.
 - **CUDA Out-Of-Memory (`OOM`)** : réduis `--batch-size 64` à `--batch-size 32` (ou `16`) sur `extract-embeddings`.
 - **Coupure en plein `extract-embeddings`** : relance la cellule avec `--resume --sync-dir ...` ; les shards déjà présents dans `shard_cache/` sur Drive ne sont pas ré-inférés.
+
+---
+
+## 7. Phase 3 — Boucle ML-Agentique Headless (`ColabBackend`)
+
+L'adaptateur `ColabBackend` (`src/dermatofusion/experiments/backends.py`) sépare les deux paliers d'exécution sans aucun calcul ML sur le poste local :
+- **Palier 1 (`tier1_cpu`)** : provisionne une VM Colab CPU (`colab new -> upload -> exec -> download -> stop`), exécute `eval-inner-candidate` en validation interne hors tuiles TBP et coupe automatiquement la session en bloc `finally`.
+- **Palier 2 (`tier2_gpu`)** : bloqué mécaniquement par `HitlApprovalRequiredError` tant qu'un approbateur humain (`hitl_approved_by`) n'a pas validé le passage GPU ou la consommation d'une des 3 promotions externes.

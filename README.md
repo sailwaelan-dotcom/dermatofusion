@@ -22,7 +22,8 @@ DermaFusion couples **2+ complementary vision branches** with a deterministic **
 | **Phase 0** | ISIC v2 client, 33 key collections, `diagnosis_1`-first taxonomy, hospital canonicalization, parallel resumable 512px WebDataset shards, 4-level dedup, `MetadataOnlyBaseline` | **Verified (152,944 imgs / 102 shards)** |
 | **Phase 1** | Multi-backbone embedding extractor (`DINOv2`, `EVA02-Large`, `DINOv3`, `MedSigLIP-448`, `DermLIP`, `PanDerm`), Foundation Probes, DeLong vs Metadata Floor, OOD, CBR, `T >= 1.0` & conformal calibration | **Ready** |
 | **System 1 & Governance** | `resolve_triage_decision`, `ProvenanceGuard`, 12 Policy-as-Code gates, Ed25519 `SignedModelBundle` | **Ready** |
-| **Phase 2** | End-to-end `ConvNeXtV2-Base` fine-tuning (`phase2/convnext_trainer.py`), 2-branch fusion + System 1 (`fusion_eval.py`), ONNX export + parity (`<= 1e-4`), `package-bundle` Ed25519 CLI | **Implemented & unit-tested** (`[edge]` FastAPI server next) |
+| **Phase 2** | End-to-end `ConvNeXtV2-Base` fine-tuning (`phase2/convnext_trainer.py`), 2-branch fusion + System 1 (`fusion_eval.py`), ONNX export + parity (`<= 1e-4`), `package-bundle` Ed25519 CLI | **Executed on L4 (`macro_cnn=0.8563`)** |
+| **Phase 3** | Autonomous ML-Agentic Harness (`src/dermatofusion/experiments/`, SHA-256 immutable surface, Inner Cross-Site CV, Simpson veto, `experiments/ledger.jsonl` with 3-promotion quota, `ColabBackend`, `.agents/` workflow) | **Implemented & unit-tested** |
 
 ## Documentation
 
