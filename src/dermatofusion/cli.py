@@ -356,6 +356,8 @@ def _cmd_run_phase1_probes(args: argparse.Namespace) -> int:
         n_bootstrap=args.n_bootstrap,
         inner_folds=args.inner_folds,
         cbr_top_k=args.cbr_top_k,
+        exclude_train_sites=args.exclude_train_sites,
+        hard_mimic_weight=args.hard_mimic_weight,
         artifacts_dir=artifacts_dir,
     )
     save_phase1_probe_report(report, args.output_dir)
@@ -468,8 +470,14 @@ def _cmd_eval_phase2_fusion(args: argparse.Namespace) -> int:
         track,
         cnn_dir=args.cnn_dir,
         phase1_dir=args.phase1_dir,
+        extra_phase1_dirs=args.extra_phase1_dirs,
         onnx_report_path=args.onnx_report,
         cnn_weight=args.cnn_weight,
+        fusion_mode=args.fusion_mode,
+        threshold_mode=args.threshold_mode,
+        exclude_tbp_sites=args.exclude_tbp_sites,
+        min_site_positives=args.min_site_positives,
+        min_site_target_sensitivity=args.min_site_target_sensitivity,
         policy=policy,
     )
     save_phase2_fusion_report(report, args.output_dir)
@@ -737,7 +745,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_p1.add_argument("--embeddings", type=Path, nargs="+", required=True)
     p_p1.add_argument("--dedup-audit", type=Path, default=None)
     p_p1.add_argument("--ood-embeddings", type=Path, nargs="*", default=None)
-    p_p1.add_argument("--probe", choices=["logistic", "mlp", "lgbm"], default="logistic")
+    p_p1.add_argument(
+        "--probe",
+        choices=["logistic", "logistic_l2", "mlp", "lgbm"],
+        default="logistic",
+    )
+    p_p1.add_argument("--exclude-train-sites", nargs="*", default=[])
+    p_p1.add_argument("--hard-mimic-weight", type=float, default=1.0)
     p_p1.add_argument("--n-bootstrap", type=int, default=500)
     p_p1.add_argument("--inner-folds", type=int, default=3)
     p_p1.add_argument("--cbr-top-k", type=int, default=5)
@@ -797,8 +811,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_f2.add_argument("--track", type=Path, required=True)
     p_f2.add_argument("--cnn-dir", type=Path, required=True)
     p_f2.add_argument("--phase1-dir", type=Path, required=True)
+    p_f2.add_argument("--extra-phase1-dirs", type=Path, nargs="*", default=[])
     p_f2.add_argument("--onnx-report", type=Path, default=None)
     p_f2.add_argument("--cnn-weight", type=float, default=0.5)
+    p_f2.add_argument(
+        "--fusion-mode",
+        choices=["prob_mean", "logit_mean"],
+        default="prob_mean",
+    )
+    p_f2.add_argument(
+        "--threshold-mode",
+        choices=["branch_min", "fused_oof_min_site"],
+        default="branch_min",
+    )
+    p_f2.add_argument(
+        "--exclude-tbp-sites",
+        nargs="*",
+        default=["vienna_queensland_milk"],
+    )
+    p_f2.add_argument("--min-site-positives", type=int, default=20)
+    p_f2.add_argument("--min-site-target-sensitivity", type=float, default=0.97)
     p_f2.add_argument("--policy", type=Path, default=Path("configs/gates/policy_gates.yaml"))
     p_f2.add_argument("--output-dir", type=Path, required=True)
     p_f2.set_defaults(func=_cmd_eval_phase2_fusion)

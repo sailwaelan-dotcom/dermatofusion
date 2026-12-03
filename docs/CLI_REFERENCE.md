@@ -127,7 +127,9 @@ dermatofusion run-phase1-probes \
 - `--embeddings` *(Path..., requis)* : un ou plusieurs stores d'embeddings fusionnés horizontalement.
 - `--dedup-audit` *(Path, défaut `None`)* : active la CV interne groupée par `group_id_by_isic`.
 - `--ood-embeddings` *(Path..., défaut `None`)* : store(s) non-skin pour le benchmark d'abstention OOD.
-- `--probe` (`logistic` | `mlp` | `lgbm`, défaut `logistic`).
+- `--probe` (`logistic` | `logistic_l2` | `mlp` | `lgbm`, défaut `logistic`).
+- `--exclude-train-sites` *(str..., défaut `[]`)* : exclut certains clusters hospitaliers (ex. `vienna_queensland_milk` TBP) de l'entraînement du probe sans filtrer les sites de test.
+- `--hard-mimic-weight` *(float, défaut `1.0`)* : surpondération d'échantillons pour les cas `is_hard_benign_mimic` lors de l'ajustement du probe.
 - `--n-bootstrap` *(int, défaut `500`)*, `--inner-folds` *(int, défaut `3`)*, `--cbr-top-k` *(int, défaut `5`)*.
 - `--save-artifacts / --no-save-artifacts` *(défaut `True`)* : sauvegarde prédictions Parquet + dossiers OOD/CBR par fold.
 - `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
@@ -196,7 +198,10 @@ dermatofusion eval-phase2-fusion \
 ```
 
 - `--registry`, `--splits`, `--track`, `--cnn-dir`, `--phase1-dir`, `--output-dir` *(Path, requis)*.
+- `--extra-phase1-dirs` *(Path..., défaut `[]`)* : répertoires Phase 1 additionnels (ex. `EVA-02-Large`) agrégés dans la branche ViT avant fusion avec le CNN.
 - `--onnx-report` *(Path, défaut `None`)*, `--cnn-weight` *(float, défaut `0.5`)*, `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
+- `--fusion-mode` (`prob_mean` | `logit_mean`, défaut `prob_mean`), `--threshold-mode` (`branch_min` | `fused_oof_min_site`, défaut `branch_min`).
+- `--exclude-tbp-sites` *(str..., défaut `vienna_queensland_milk`)*, `--min-site-positives` *(int, défaut `20`)*, `--min-site-target-sensitivity` *(float, défaut `0.97`)*.
 
 ---
 

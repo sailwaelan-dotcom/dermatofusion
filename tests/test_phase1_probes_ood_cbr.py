@@ -508,3 +508,91 @@ def test_phase1_subcohort_stratification_exposes_simpsons_paradox(tmp_path: Path
     assert "Stratified Sub-Cohorts" in md_text
     assert "mel_self_mobile" in md_text
     assert "sydney_rpa_clinical" in md_text
+
+
+def test_phase1_logistic_l2_exclude_train_sites_and_oof_export(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    records: list[ISICRecord] = []
+    for i in range(42):
+        if i < 14:
+            site = "mskcc"
+        elif i < 28:
+            site = "hiba"
+        else:
+            site = "vienna_queensland_milk"
+        is_mal = (i % 2) == 0 if site != "vienna_queensland_milk" else False
+        records.append(
+            ISICRecord(
+                isic_id=f"ISIC_L2_{i:03d}",
+                hospital_cluster=site,
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                diagnosis_confirm_type="histopathology",
+                fine_class=DiagnosisClass.MELANOMA if is_mal else DiagnosisClass.NEVUS,
+                binary_malignant=is_mal,
+                is_melanoma=is_mal,
+                is_hard_benign_mimic=(not is_mal and i % 4 == 1),
+                age_approx=55.0 if is_mal else 35.0,
+                sex="male" if is_mal else "female",
+                anatom_site="trunk",
+            )
+        )
+
+    shards_dir = tmp_path / "shards"
+    build_webdataset_shards(
+        records,
+        lambda r: Image.new(
+            "RGB", (32, 32), (230, 30, 30) if r.binary_malignant else (30, 30, 230)
+        ),
+        shards_dir,
+        max_samples_per_shard=42,
+    )
+
+    class _L2Enc:
+        def __init__(self) -> None:
+            self.spec = get_backbone_entry("eva02_large")
+            self.model_id = self.spec.default_model_id
+            self.img_size = self.spec.default_img_size
+
+        def encode_pil_batch(self, images: list[Image.Image]) -> np.ndarray:
+            arr = rng.normal(0.0, 0.2, size=(len(images), 12)).astype(np.float32)
+            for idx, img in enumerate(images):
+                px = np.asarray(img, dtype=np.float32)
+                arr[idx, 0] = 3.0 if px[:, :, 0].mean() > px[:, :, 2].mean() else -3.0
+            return arr
+
+    emb_dir = tmp_path / "emb_eva"
+    extract_embeddings_from_shards(shards_dir, _L2Enc(), emb_dir)
+    track = load_track_config(Path("configs/tracks/commercial_osi.yaml"))
+    unique_recs, dedup_audit = deduplicate_records(records, phash_max_hamming=-1)
+    split_manifest = build_leakage_free_splits(unique_recs, dedup_audit, track)
+
+    art_dir = tmp_path / "art_l2"
+    rep = run_phase1_probe_evaluation(
+        unique_recs,
+        split_manifest,
+        emb_dir,
+        track,
+        probe_type="logistic_l2",
+        dedup_audit=dedup_audit,
+        exclude_train_sites=["vienna_queensland_milk"],
+        hard_mimic_weight=2.0,
+        n_bootstrap=20,
+        artifacts_dir=art_dir,
+    )
+    assert rep.probe_type == "logistic_l2"
+    assert rep.macro_vision_auroc is not None and rep.macro_vision_auroc > 0.90
+    msk_fold = next(f for f in rep.folds if f.holdout_site == "mskcc")
+    assert msk_fold.n_train == 14
+    oof_file = art_dir / "fold_mskcc_oof_predictions.parquet"
+    assert oof_file.is_file()
+    import pyarrow.parquet as pq
+
+    oof_tbl = pq.read_table(oof_file)
+    assert set(oof_tbl.column_names) >= {
+        "isic_id",
+        "y_malignant",
+        "is_melanoma",
+        "hospital_cluster",
+        "vision_cal_prob",
+    }
+    assert "vienna_queensland_milk" not in set(oof_tbl["hospital_cluster"].to_pylist())

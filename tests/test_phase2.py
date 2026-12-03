@@ -523,3 +523,141 @@ def test_build_optimizer_param_groups_isolates_head_and_no_decay() -> None:
     assert by_name["head_w"] == (3e-4, 1e-2)
     assert by_name["head_b"] == (3e-4, 0.0)
     assert by_name["head_n"] == (3e-4, 0.0)
+
+
+def test_phase2_fusion_logit_mean_multi_vit_and_fused_oof_thresholds(tmp_path: Path) -> None:
+    recs = _make_records(40)
+    track = load_track_config(Path("configs/tracks/commercial_osi.yaml"))
+    unique_recs, dedup_audit = deduplicate_records(recs, phash_max_hamming=-1)
+    manifest = build_leakage_free_splits(unique_recs, dedup_audit, track)
+
+    cnn_dir = tmp_path / "cnn"
+    p1_a = tmp_path / "p1_a"
+    p1_b = tmp_path / "p1_b"
+    cnn_dir.mkdir(parents=True, exist_ok=True)
+    p1_a.mkdir(parents=True, exist_ok=True)
+    p1_b.mkdir(parents=True, exist_ok=True)
+
+    for p1d, wl in ((p1_a, WeightLicense.APACHE_2_0.value), (p1_b, WeightLicense.MIT.value)):
+        (p1d / "phase1_probe_report.json").write_text(
+            json.dumps(
+                {
+                    "weight_licenses": [wl],
+                    "min_calibration_temperature": 1.15,
+                    "policy_snapshot": {"ood_non_skin_abstention_rate": 1.0},
+                    "folds": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    rec_by_id = {r.isic_id: r for r in unique_recs}
+    for fold in manifest.folds:
+        te_ids = fold.test_isic_ids
+        tr_ids = fold.train_isic_ids
+        y_te = [1 if rec_by_id[i].binary_malignant else 0 for i in te_ids]
+        y_tr = [1 if rec_by_id[i].binary_malignant else 0 for i in tr_ids]
+        ym_tr = [bool(rec_by_id[i].is_melanoma) for i in tr_ids]
+        hc_tr = [rec_by_id[i].hospital_cluster for i in tr_ids]
+
+        p_cnn_te = [0.90 if y else 0.08 for y in y_te]
+        p_va_te = [0.85 if y else 0.10 for y in y_te]
+        p_vb_te = [0.88 if y else 0.12 for y in y_te]
+        p_meta_te = [0.52 if (idx % 3 == 0) else 0.48 for idx, _ in enumerate(y_te)]
+        p_cnn_tr = [0.75 if y else 0.10 for y in y_tr]
+        p_va_tr = [0.72 if y else 0.12 for y in y_tr]
+        p_vb_tr = [0.74 if y else 0.13 for y in y_tr]
+
+        pq.write_table(
+            pa.table(
+                {
+                    "isic_id": te_ids,
+                    "y_malignant": y_te,
+                    "cnn_cal_prob": p_cnn_te,
+                }
+            ),
+            cnn_dir / f"fold_{fold.holdout_site}_predictions.parquet",
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "isic_id": tr_ids,
+                    "y_malignant": y_tr,
+                    "is_melanoma": ym_tr,
+                    "cnn_cal_prob": p_cnn_tr,
+                }
+            ),
+            cnn_dir / f"fold_{fold.holdout_site}_val_predictions.parquet",
+        )
+        for p1d, p_te, p_tr in ((p1_a, p_va_te, p_va_tr), (p1_b, p_vb_te, p_vb_tr)):
+            pq.write_table(
+                pa.table(
+                    {
+                        "isic_id": te_ids,
+                        "y_malignant": y_te,
+                        "vision_cal_prob": p_te,
+                        "metadata_prob": p_meta_te,
+                        "ood_abstain": [False] * len(te_ids),
+                    }
+                ),
+                p1d / f"fold_{fold.holdout_site}_predictions.parquet",
+            )
+            pq.write_table(
+                pa.table(
+                    {
+                        "isic_id": tr_ids,
+                        "y_malignant": y_tr,
+                        "is_melanoma": ym_tr,
+                        "hospital_cluster": hc_tr,
+                        "vision_cal_prob": p_tr,
+                    }
+                ),
+                p1d / f"fold_{fold.holdout_site}_oof_predictions.parquet",
+            )
+
+    reg_path = tmp_path / "reg.parquet"
+    sp_path = tmp_path / "splits.json"
+    out_dir = tmp_path / "fus_out"
+    records_to_parquet(unique_recs, reg_path)
+    sp_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    rc = cli_main(
+        [
+            "eval-phase2-fusion",
+            "--registry",
+            str(reg_path),
+            "--splits",
+            str(sp_path),
+            "--track",
+            "configs/tracks/commercial_osi.yaml",
+            "--cnn-dir",
+            str(cnn_dir),
+            "--phase1-dir",
+            str(p1_a),
+            "--extra-phase1-dirs",
+            str(p1_b),
+            "--cnn-weight",
+            "0.5",
+            "--fusion-mode",
+            "logit_mean",
+            "--threshold-mode",
+            "fused_oof_min_site",
+            "--min-site-positives",
+            "5",
+            "--min-site-target-sensitivity",
+            "0.97",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_dir / "phase2_fusion_report.json").read_text(encoding="utf-8"))
+    assert rep["fusion_mode"] == "logit_mean"
+    assert rep["threshold_mode"] == "fused_oof_min_site"
+    assert set(rep["weight_licenses"]) == {WeightLicense.MIT.value, WeightLicense.APACHE_2_0.value}
+    assert rep["gate_verdict"]["decision"] == "PASS"
+    valid_folds = [f for f in rep["folds"] if f["ensemble_auroc_ci"] is not None]
+    assert valid_folds and all(
+        f["threshold_source"].startswith("fused_oof_min_site")
+        for f in valid_folds
+    )

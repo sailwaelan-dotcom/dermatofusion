@@ -17,7 +17,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import Normalizer, StandardScaler
 
 from dermatofusion.data.dedup import DedupAuditResult, SplitManifest
 from dermatofusion.data.isic_client import ISICRecord
@@ -65,7 +65,7 @@ from dermatofusion.provenance import (
     WeightLicense,
 )
 
-ProbeType = Literal["logistic", "mlp", "lgbm"]
+ProbeType = Literal["logistic", "logistic_l2", "mlp", "lgbm"]
 
 
 class SubCohortPhase1Result(BaseModel):
@@ -200,6 +200,21 @@ def _make_binary_estimator(
                 ),
             ]
         )
+    if probe_type == "logistic_l2":
+        return Pipeline(
+            [
+                ("norm", Normalizer(norm="l2")),
+                (
+                    "clf",
+                    LogisticRegression(
+                        C=c_val,
+                        class_weight="balanced",
+                        max_iter=1000,
+                        random_state=seed,
+                    ),
+                ),
+            ]
+        )
     if probe_type == "mlp":
         return Pipeline(
             [
@@ -232,24 +247,41 @@ def _make_binary_estimator(
     raise ValueError(f"Unsupported probe_type: {probe_type}")
 
 
+def _fit_with_weight(
+    est: Any,
+    X: np.ndarray,
+    y: np.ndarray,
+    sample_weight: np.ndarray | None,
+) -> None:
+    if sample_weight is None:
+        est.fit(X, y)
+    elif isinstance(est, Pipeline):
+        est.fit(X, y, clf__sample_weight=sample_weight)
+    else:
+        est.fit(X, y, sample_weight=sample_weight)
+
+
 def _compute_oof_and_fit_probe(
     X_train: np.ndarray,
     y_train: np.ndarray,
     inner_folds: list[tuple[np.ndarray, np.ndarray]],
     *,
     probe_type: ProbeType,
+    sample_weight: np.ndarray | None = None,
     seed: int,
 ) -> tuple[np.ndarray, Any]:
     best_c = 1.0
-    if probe_type == "logistic" and inner_folds:
+    if probe_type in ("logistic", "logistic_l2") and inner_folds:
+        c_grid = (0.1, 1.0, 5.0) if probe_type == "logistic_l2" else (0.01, 0.1, 1.0, 10.0)
         best_auc = -1.0
-        for c_cand in (0.01, 0.1, 1.0, 10.0):
+        for c_cand in c_grid:
             oof_cand = np.zeros(len(y_train), dtype=np.float64)
             for tr_idx, va_idx in inner_folds:
                 est = _make_binary_estimator(
-                    "logistic", c_val=c_cand, n_train=len(tr_idx), seed=seed
+                    probe_type, c_val=c_cand, n_train=len(tr_idx), seed=seed
                 )
-                est.fit(X_train[tr_idx], y_train[tr_idx])
+                w_sub = sample_weight[tr_idx] if sample_weight is not None else None
+                _fit_with_weight(est, X_train[tr_idx], y_train[tr_idx], w_sub)
                 oof_cand[va_idx] = est.predict_proba(X_train[va_idx])[:, 1]
             auc = float(roc_auc_score(y_train, oof_cand))
             if auc > best_auc:
@@ -262,17 +294,18 @@ def _compute_oof_and_fit_probe(
             est = _make_binary_estimator(
                 probe_type, c_val=best_c, n_train=len(tr_idx), seed=seed
             )
-            est.fit(X_train[tr_idx], y_train[tr_idx])
+            w_sub = sample_weight[tr_idx] if sample_weight is not None else None
+            _fit_with_weight(est, X_train[tr_idx], y_train[tr_idx], w_sub)
             oof_probs[va_idx] = est.predict_proba(X_train[va_idx])[:, 1]
     else:
         est = _make_binary_estimator(probe_type, c_val=best_c, n_train=len(y_train), seed=seed)
-        est.fit(X_train, y_train)
+        _fit_with_weight(est, X_train, y_train, sample_weight)
         oof_probs = np.asarray(est.predict_proba(X_train)[:, 1], dtype=np.float64)
 
     final_est = _make_binary_estimator(
         probe_type, c_val=best_c, n_train=len(y_train), seed=seed
     )
-    final_est.fit(X_train, y_train)
+    _fit_with_weight(final_est, X_train, y_train, sample_weight)
     return oof_probs, final_est
 
 
@@ -528,6 +561,29 @@ def _save_fold_predictions(
     os.replace(tmp_path, path)
 
 
+def _save_fold_oof_predictions(
+    path: Path,
+    train_ids: Sequence[str],
+    y_train: np.ndarray,
+    y_train_mel: np.ndarray,
+    hospital_clusters: Sequence[str],
+    oof_vis_cal: np.ndarray,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.table(
+        {
+            "isic_id": pa.array(list(train_ids), type=pa.string()),
+            "y_malignant": pa.array(y_train.astype(np.int64), type=pa.int64()),
+            "is_melanoma": pa.array(y_train_mel.astype(bool), type=pa.bool_()),
+            "hospital_cluster": pa.array(list(hospital_clusters), type=pa.string()),
+            "vision_cal_prob": pa.array(oof_vis_cal.astype(np.float64), type=pa.float64()),
+        }
+    )
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    pq.write_table(table, tmp_path, compression="zstd")
+    os.replace(tmp_path, path)
+
+
 def run_phase1_probe_evaluation(
     records: list[ISICRecord],
     split_manifest: SplitManifest,
@@ -542,6 +598,8 @@ def run_phase1_probe_evaluation(
     inner_folds: int = 3,
     cbr_top_k: int = 5,
     min_subcohort_samples: int = 20,
+    exclude_train_sites: Sequence[str] = (),
+    hard_mimic_weight: float = 1.0,
     seed: int = 42,
     artifacts_dir: Path | None = None,
 ) -> Phase1ProbeReport:
@@ -605,12 +663,15 @@ def run_phase1_probe_evaluation(
     pooled_meta: list[np.ndarray] = []
     all_seen_data_tiers: set[DataLicenseTier] = set()
 
+    excluded_sites = set(exclude_train_sites)
     for fold in split_manifest.folds:
         sliced = slice_fold_embeddings(dirs, fold, track=track, unnormalize=False)
         tr_mask = [
             i
             for i, r in enumerate(sliced.train_records)
-            if r.binary_malignant is not None and r.isic_id in records_by_id
+            if r.binary_malignant is not None
+            and r.isic_id in records_by_id
+            and records_by_id[r.isic_id].hospital_cluster not in excluded_sites
         ]
         te_mask = [
             i
@@ -657,8 +718,22 @@ def run_phase1_probe_evaluation(
         inner = _build_inner_folds(
             tr_recs, y_train, group_id_by_isic=group_map, n_splits=inner_folds, seed=seed
         )
+        train_sample_weight = (
+            np.where(
+                [bool(r.is_hard_benign_mimic) for r in tr_isic_recs],
+                float(hard_mimic_weight),
+                1.0,
+            )
+            if hard_mimic_weight != 1.0
+            else None
+        )
         oof_vis_raw, vis_est = _compute_oof_and_fit_probe(
-            X_train, y_train, inner, probe_type=probe_type, seed=seed
+            X_train,
+            y_train,
+            inner,
+            probe_type=probe_type,
+            sample_weight=train_sample_weight,
+            seed=seed,
         )
         oof_meta_probs, meta_est = _compute_oof_metadata(
             tr_isic_recs, y_train, inner, seed=seed
@@ -768,6 +843,14 @@ def run_phase1_probe_evaluation(
                 test_fusion_probs,
                 test_ood_scores,
                 test_ood_abstain,
+            )
+            _save_fold_oof_predictions(
+                artifacts_dir / f"fold_{fold.holdout_site}_oof_predictions.parquet",
+                [r.isic_id for r in tr_recs],
+                y_train,
+                y_train_mel,
+                [r.hospital_cluster for r in tr_isic_recs],
+                oof_vis_cal,
             )
             ood_det.save(artifacts_dir / f"fold_{fold.holdout_site}_ood")
             cbr.save(artifacts_dir / f"fold_{fold.holdout_site}_cbr")

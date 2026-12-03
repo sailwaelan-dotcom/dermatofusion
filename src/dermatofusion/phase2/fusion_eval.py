@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -34,6 +34,7 @@ from dermatofusion.eval.metrics import (
 from dermatofusion.phase1.calibration import (
     apply_temperature_scaling_array,
     evaluate_operating_point,
+    fit_temperature_scaling,
     fit_triage_thresholds,
     probs_to_logits,
 )
@@ -49,6 +50,9 @@ from dermatofusion.provenance import (
     TrackConfig,
     WeightLicense,
 )
+
+FusionMode = Literal["prob_mean", "logit_mean"]
+ThresholdMode = Literal["branch_min", "fused_oof_min_site"]
 
 
 class BranchFusionFoldResult(BaseModel):
@@ -89,6 +93,8 @@ class Phase2FusionReport(BaseModel):
     track_id: str
     eval_protocol: str
     cnn_weight: float
+    fusion_mode: str = "prob_mean"
+    threshold_mode: str = "branch_min"
     max_disagreement: float
     redistributable_weights: bool
     weight_licenses: list[WeightLicense] = Field(default_factory=list)
@@ -124,6 +130,35 @@ def _find_phase1_pred_file(phase1_dir: Path, holdout_site: str) -> Path:
     raise FileNotFoundError(f"Missing Phase 1 predictions for '{holdout_site}' in {phase1_dir}")
 
 
+def _find_phase1_oof_file(phase1_dir: Path, holdout_site: str) -> Path | None:
+    for cand in (
+        phase1_dir / f"fold_{holdout_site}_oof_predictions.parquet",
+        phase1_dir / "artifacts" / f"fold_{holdout_site}_oof_predictions.parquet",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _fuse_probabilities(
+    probs_list: Sequence[np.ndarray],
+    weights: np.ndarray,
+    *,
+    fusion_mode: FusionMode,
+) -> np.ndarray:
+    if fusion_mode == "prob_mean":
+        blended = np.zeros_like(probs_list[0], dtype=np.float64)
+        for w, p in zip(weights, probs_list):
+            blended += float(w) * p
+        return np.asarray(np.clip(blended, 1e-6, 1.0 - 1e-6), dtype=np.float64)
+    if fusion_mode == "logit_mean":
+        z = np.zeros_like(probs_list[0], dtype=np.float64)
+        for w, p in zip(weights, probs_list):
+            z += float(w) * probs_to_logits(p)
+        return np.asarray(np.clip(1.0 / (1.0 + np.exp(-z)), 1e-6, 1.0 - 1e-6), dtype=np.float64)
+    raise ValueError(f"Unsupported fusion_mode: {fusion_mode}")
+
+
 def _find_cnn_pred_file(cnn_dir: Path, holdout_site: str) -> Path:
     for cand in (
         cnn_dir / f"fold_{holdout_site}_predictions.parquet",
@@ -153,9 +188,15 @@ def evaluate_phase2_fusion(
     *,
     cnn_dir: Path,
     phase1_dir: Path,
+    extra_phase1_dirs: Sequence[Path] = (),
     onnx_report_path: Path | None = None,
     phase1_report_path: Path | None = None,
     cnn_weight: float = 0.5,
+    fusion_mode: FusionMode = "prob_mean",
+    threshold_mode: ThresholdMode = "branch_min",
+    exclude_tbp_sites: Sequence[str] = ("vienna_queensland_milk",),
+    min_site_positives: int = 20,
+    min_site_target_sensitivity: float = 0.97,
     max_disagreement: float = 0.30,
     policy: PolicyGateConfig | None = None,
     n_bootstrap: int = 500,
@@ -170,35 +211,46 @@ def evaluate_phase2_fusion(
     records_by_id = {r.isic_id: r for r in records}
     eligible_tiers = {r.license_tier for r in records if r.license_tier in allowed_tiers}
 
+    all_p1_dirs = [phase1_dir, *extra_phase1_dirs]
     weight_licenses: list[WeightLicense] = [WeightLicense.MIT]
-    min_temp = 1.0
-    ood_abs_rate_from_p1: float | None = None
+    p1_temps: list[float] = []
+    ood_abs_rates: list[float] = []
     p1_thr_by_site: dict[str, tuple[float, float]] = {}
-    p1_rep_file = phase1_report_path or (phase1_dir / "phase1_probe_report.json")
-    if p1_rep_file.is_file():
+
+    for idx_p1, p1_d in enumerate(all_p1_dirs):
+        p1_rep_file = (
+            phase1_report_path
+            if (idx_p1 == 0 and phase1_report_path is not None)
+            else (p1_d / "phase1_probe_report.json")
+        )
+        if not p1_rep_file.is_file():
+            continue
         p1_raw = json.loads(p1_rep_file.read_text(encoding="utf-8"))
         for wl in p1_raw.get("weight_licenses", []):
             w_enum = WeightLicense(wl)
             if w_enum not in weight_licenses:
                 weight_licenses.append(w_enum)
         if p1_raw.get("min_calibration_temperature") is not None:
-            min_temp = max(1.0, float(p1_raw["min_calibration_temperature"]))
+            p1_temps.append(max(1.0, float(p1_raw["min_calibration_temperature"])))
         p1_snap = p1_raw.get("policy_snapshot") or {}
         if "ood_non_skin_abstention_rate" in p1_snap:
-            ood_abs_rate_from_p1 = float(p1_snap["ood_non_skin_abstention_rate"])
-        for f_entry in p1_raw.get("folds", []):
-            site = f_entry.get("holdout_site")
-            thr_dict = f_entry.get("thresholds")
-            if (
-                site
-                and isinstance(thr_dict, dict)
-                and thr_dict.get("tau_green_max") is not None
-                and thr_dict.get("tau_red_min") is not None
-            ):
-                p1_thr_by_site[str(site)] = (
-                    float(thr_dict["tau_green_max"]),
-                    float(thr_dict["tau_red_min"]),
-                )
+            ood_abs_rates.append(float(p1_snap["ood_non_skin_abstention_rate"]))
+        if idx_p1 == 0:
+            for f_entry in p1_raw.get("folds", []):
+                site = f_entry.get("holdout_site")
+                thr_dict = f_entry.get("thresholds")
+                if (
+                    site
+                    and isinstance(thr_dict, dict)
+                    and thr_dict.get("tau_green_max") is not None
+                    and thr_dict.get("tau_red_min") is not None
+                ):
+                    p1_thr_by_site[str(site)] = (
+                        float(thr_dict["tau_green_max"]),
+                        float(thr_dict["tau_red_min"]),
+                    )
+    min_temp = min(p1_temps) if p1_temps else 1.0
+    ood_abs_rate_from_p1: float | None = min(ood_abs_rates) if ood_abs_rates else None
 
     prov = ProvenanceGuard.validate(
         track,
@@ -233,14 +285,20 @@ def evaluate_phase2_fusion(
     pooled_meta: list[np.ndarray] = []
     seen_tiers: set[DataLicenseTier] = set()
 
+    tbp_excluded = set(exclude_tbp_sites)
     for fold in split_manifest.folds:
         cnn_by_id = _load_parquet_by_id(_find_cnn_pred_file(cnn_dir, fold.holdout_site))
-        p1_by_id = _load_parquet_by_id(_find_phase1_pred_file(phase1_dir, fold.holdout_site))
+        p1_by_id_list = [
+            _load_parquet_by_id(_find_phase1_pred_file(p1_d, fold.holdout_site))
+            for p1_d in all_p1_dirs
+        ]
 
         aligned_ids = [
             iid
             for iid in fold.test_isic_ids
-            if iid in cnn_by_id and iid in p1_by_id and iid in records_by_id
+            if iid in cnn_by_id
+            and all(iid in p1_map for p1_map in p1_by_id_list)
+            and iid in records_by_id
         ]
         te_recs = [
             records_by_id[iid]
@@ -283,17 +341,38 @@ def evaluate_phase2_fusion(
         p_cnn = np.array(
             [float(cnn_by_id[r.isic_id]["cnn_cal_prob"]) for r in te_recs], dtype=np.float64
         )
-        p_vit = np.array(
-            [float(p1_by_id[r.isic_id]["vision_cal_prob"]) for r in te_recs], dtype=np.float64
-        )
+        p_vit_list = [
+            np.array(
+                [float(p1_map[r.isic_id]["vision_cal_prob"]) for r in te_recs],
+                dtype=np.float64,
+            )
+            for p1_map in p1_by_id_list
+        ]
+        if len(p_vit_list) == 1:
+            p_vit = p_vit_list[0]
+        else:
+            vit_weights = np.full(len(p_vit_list), 1.0 / len(p_vit_list), dtype=np.float64)
+            p_vit = _fuse_probabilities(p_vit_list, vit_weights, fusion_mode=fusion_mode)
+
         p_meta = np.array(
-            [float(p1_by_id[r.isic_id]["metadata_prob"]) for r in te_recs], dtype=np.float64
+            [float(p1_by_id_list[0][r.isic_id]["metadata_prob"]) for r in te_recs],
+            dtype=np.float64,
         )
-        ood_abstain = np.array(
-            [bool(p1_by_id[r.isic_id]["ood_abstain"]) for r in te_recs], dtype=bool
+        ood_abstain = np.logical_or.reduce(
+            [
+                np.array([bool(p1_map[r.isic_id]["ood_abstain"]) for r in te_recs], dtype=bool)
+                for p1_map in p1_by_id_list
+            ]
         )
 
-        p_ens = np.clip(cnn_weight * p_cnn + (1.0 - cnn_weight) * p_vit, 1e-6, 1.0 - 1e-6)
+        ens_weights = np.array(
+            [cnn_weight, *((1.0 - cnn_weight) / len(p_vit_list) for _ in p_vit_list)],
+            dtype=np.float64,
+        )
+        p_ens_raw = _fuse_probabilities(
+            [p_cnn, *p_vit_list], ens_weights, fusion_mode=fusion_mode
+        )
+        p_ens = p_ens_raw
         disagreement = np.abs(p_cnn - p_vit)
 
         # Logit blend with metadata (70% vision ensemble + 30% metadata) for diagnostic comparison
@@ -301,38 +380,138 @@ def evaluate_phase2_fusion(
         p_fus = apply_temperature_scaling_array(1.0 / (1.0 + np.exp(-fus_logit)), 1.0)
 
         # Calibrate triage thresholds strictly from internal validation / Phase 1 OOF (never y_test)
-        cnn_thr = None
-        val_path = _find_cnn_val_pred_file(cnn_dir, fold.holdout_site)
-        if val_path is not None:
-            val_rows = pq.read_table(val_path).to_pylist()
-            if val_rows:
-                p_val_cnn = np.array([float(r["cnn_cal_prob"]) for r in val_rows], dtype=np.float64)
-                y_val_mal = np.array([bool(r["y_malignant"]) for r in val_rows], dtype=bool)
-                y_val_mel = np.array(
-                    [
-                        bool(r["is_melanoma"]) if "is_melanoma" in r else bool(r["y_malignant"])
-                        for r in val_rows
-                    ],
-                    dtype=bool,
-                )
-                if np.any(y_val_mal) and np.any(~y_val_mal):
-                    cnn_thr = fit_triage_thresholds(p_val_cnn, y_val_mal, y_val_mel)
+        tau_green_max: float | None = None
+        tau_red_min: float | None = None
+        threshold_source: str | None = None
 
-        p1_thr = p1_thr_by_site.get(fold.holdout_site)
-        if cnn_thr is not None and p1_thr is not None:
-            tau_green_max = min(cnn_thr.tau_green_max, p1_thr[0])
-            tau_red_min = max(tau_green_max, min(cnn_thr.tau_red_min, p1_thr[1]))
-            threshold_source = "cnn_val_and_phase1_oof_min"
-        elif cnn_thr is not None:
-            tau_green_max = cnn_thr.tau_green_max
-            tau_red_min = cnn_thr.tau_red_min
-            threshold_source = "cnn_val_only"
-        elif p1_thr is not None:
-            tau_green_max, tau_red_min = p1_thr
-            threshold_source = "phase1_oof_only"
-        else:
-            tau_green_max, tau_red_min = 0.10, 0.50
-            threshold_source = "default_conservative_fallback"
+        if threshold_mode == "fused_oof_min_site":
+            val_path = _find_cnn_val_pred_file(cnn_dir, fold.holdout_site)
+            p1_oof_paths = [_find_phase1_oof_file(p1_d, fold.holdout_site) for p1_d in all_p1_dirs]
+            if val_path is not None and all(p is not None for p in p1_oof_paths):
+                cnn_val_by_id = _load_parquet_by_id(val_path)
+                p1_oof_maps = [
+                    _load_parquet_by_id(p) for p in p1_oof_paths if p is not None
+                ]
+                fold_train_set = set(fold.train_isic_ids)
+                val_ids = [
+                    iid
+                    for iid in cnn_val_by_id
+                    if iid in fold_train_set
+                    and all(iid in pm for pm in p1_oof_maps)
+                    and iid in records_by_id
+                    and records_by_id[iid].binary_malignant is not None
+                    and records_by_id[iid].hospital_cluster not in tbp_excluded
+                ]
+                if val_ids:
+                    y_val_int = np.array(
+                        [1 if records_by_id[iid].binary_malignant else 0 for iid in val_ids],
+                        dtype=np.int64,
+                    )
+                    if np.any(y_val_int == 1) and np.any(y_val_int == 0):
+                        p_val_cnn = np.array(
+                            [float(cnn_val_by_id[iid]["cnn_cal_prob"]) for iid in val_ids],
+                            dtype=np.float64,
+                        )
+                        p_val_vits = [
+                            np.array(
+                                [float(pm[iid]["vision_cal_prob"]) for iid in val_ids],
+                                dtype=np.float64,
+                            )
+                            for pm in p1_oof_maps
+                        ]
+                        p_ens_val_raw = _fuse_probabilities(
+                            [p_val_cnn, *p_val_vits], ens_weights, fusion_mode=fusion_mode
+                        )
+                        ens_cal = fit_temperature_scaling(p_ens_val_raw, y_val_int)
+                        t_ens = max(1.0, float(ens_cal.temperature))
+                        min_temp = min(min_temp, t_ens)
+                        p_ens_val = apply_temperature_scaling_array(p_ens_val_raw, t_ens)
+                        p_ens = apply_temperature_scaling_array(p_ens_raw, t_ens)
+                        fus_logit = 0.7 * probs_to_logits(p_ens) + 0.3 * probs_to_logits(p_meta)
+                        p_fus = apply_temperature_scaling_array(
+                            1.0 / (1.0 + np.exp(-fus_logit)), 1.0
+                        )
+
+                        y_val_mel = np.array(
+                            [bool(records_by_id[iid].is_melanoma) for iid in val_ids],
+                            dtype=bool,
+                        )
+                        by_site_idx: dict[str, list[int]] = {}
+                        for idx_v, iid in enumerate(val_ids):
+                            hc = records_by_id[iid].hospital_cluster
+                            by_site_idx.setdefault(hc, []).append(idx_v)
+
+                        site_thrs = []
+                        for idxs in by_site_idx.values():
+                            ys = y_val_int[idxs]
+                            if int(np.sum(ys == 1)) >= min_site_positives and np.any(ys == 0):
+                                site_thrs.append(
+                                    fit_triage_thresholds(
+                                        p_ens_val[idxs],
+                                        ys.astype(bool),
+                                        y_val_mel[idxs],
+                                        malignant_min_sensitivity=min_site_target_sensitivity,
+                                        melanoma_min_sensitivity=min_site_target_sensitivity,
+                                    )
+                                )
+                        if site_thrs:
+                            tau_green_max = min(t.tau_green_max for t in site_thrs)
+                            tau_red_min = max(
+                                tau_green_max, min(t.tau_red_min for t in site_thrs)
+                            )
+                            threshold_source = (
+                                f"fused_oof_min_site({len(site_thrs)}sites"
+                                f"_t{min_site_target_sensitivity:.2f})"
+                            )
+                        else:
+                            pooled_thr = fit_triage_thresholds(
+                                p_ens_val,
+                                y_val_int.astype(bool),
+                                y_val_mel,
+                                malignant_min_sensitivity=min_site_target_sensitivity,
+                                melanoma_min_sensitivity=min_site_target_sensitivity,
+                            )
+                            tau_green_max = pooled_thr.tau_green_max
+                            tau_red_min = pooled_thr.tau_red_min
+                            threshold_source = (
+                                f"fused_oof_pooled_t{min_site_target_sensitivity:.2f}"
+                            )
+
+        if tau_green_max is None or tau_red_min is None or threshold_source is None:
+            cnn_thr = None
+            val_path = _find_cnn_val_pred_file(cnn_dir, fold.holdout_site)
+            if val_path is not None:
+                val_rows = pq.read_table(val_path).to_pylist()
+                if val_rows:
+                    p_val_cnn = np.array(
+                        [float(r["cnn_cal_prob"]) for r in val_rows], dtype=np.float64
+                    )
+                    y_val_mal = np.array([bool(r["y_malignant"]) for r in val_rows], dtype=bool)
+                    y_val_mel = np.array(
+                        [
+                            bool(r["is_melanoma"]) if "is_melanoma" in r else bool(r["y_malignant"])
+                            for r in val_rows
+                        ],
+                        dtype=bool,
+                    )
+                    if np.any(y_val_mal) and np.any(~y_val_mal):
+                        cnn_thr = fit_triage_thresholds(p_val_cnn, y_val_mal, y_val_mel)
+
+            p1_thr = p1_thr_by_site.get(fold.holdout_site)
+            if cnn_thr is not None and p1_thr is not None:
+                tau_green_max = min(cnn_thr.tau_green_max, p1_thr[0])
+                tau_red_min = max(tau_green_max, min(cnn_thr.tau_red_min, p1_thr[1]))
+                threshold_source = "cnn_val_and_phase1_oof_min"
+            elif cnn_thr is not None:
+                tau_green_max = cnn_thr.tau_green_max
+                tau_red_min = cnn_thr.tau_red_min
+                threshold_source = "cnn_val_only"
+            elif p1_thr is not None:
+                tau_green_max, tau_red_min = p1_thr
+                threshold_source = "phase1_oof_only"
+            else:
+                tau_green_max, tau_red_min = 0.10, 0.50
+                threshold_source = "default_conservative_fallback"
 
         op_test = evaluate_operating_point(p_ens, y_test.astype(bool), y_test_mel, tau_green_max)
 
@@ -503,6 +682,8 @@ def evaluate_phase2_fusion(
         track_id=track.track_id.value,
         eval_protocol=track.eval_protocol,
         cnn_weight=cnn_weight,
+        fusion_mode=fusion_mode,
+        threshold_mode=threshold_mode,
         max_disagreement=max_disagreement,
         redistributable_weights=prov.redistributable_weights,
         weight_licenses=weight_licenses,
