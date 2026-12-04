@@ -358,6 +358,8 @@ def _cmd_run_phase1_probes(args: argparse.Namespace) -> int:
         cbr_top_k=args.cbr_top_k,
         exclude_train_sites=args.exclude_train_sites,
         hard_mimic_weight=args.hard_mimic_weight,
+        inner_cv_mode=args.inner_cv_mode,
+        calibrate_prior_bias=args.calibrate_prior_bias,
         artifacts_dir=artifacts_dir,
     )
     save_phase1_probe_report(report, args.output_dir)
@@ -478,6 +480,7 @@ def _cmd_eval_phase2_fusion(args: argparse.Namespace) -> int:
         exclude_tbp_sites=args.exclude_tbp_sites,
         min_site_positives=args.min_site_positives,
         min_site_target_sensitivity=args.min_site_target_sensitivity,
+        calibrate_prior_bias=args.calibrate_prior_bias,
         policy=policy,
     )
     save_phase2_fusion_report(report, args.output_dir)
@@ -601,6 +604,8 @@ def _cmd_eval_inner_candidate(args: argparse.Namespace) -> int:
         exclude_tbp_sites=args.exclude_tbp_sites,
         tbp_calibration_weight=args.tbp_calibration_weight,
         min_site_positives=args.min_site_positives,
+        calibrate_prior_bias=args.calibrate_prior_bias,
+        target_sensitivity=args.target_sensitivity,
     )
     json_path, md_path, decision = save_inner_eval_report(
         summary,
@@ -752,6 +757,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_p1.add_argument("--exclude-train-sites", nargs="*", default=[])
     p_p1.add_argument("--hard-mimic-weight", type=float, default=1.0)
+    p_p1.add_argument(
+        "--inner-cv-mode",
+        choices=["patient_group", "hospital_loho"],
+        default="patient_group",
+    )
+    p_p1.add_argument(
+        "--calibrate-prior-bias",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     p_p1.add_argument("--n-bootstrap", type=int, default=500)
     p_p1.add_argument("--inner-folds", type=int, default=3)
     p_p1.add_argument("--cbr-top-k", type=int, default=5)
@@ -831,6 +846,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_f2.add_argument("--min-site-positives", type=int, default=20)
     p_f2.add_argument("--min-site-target-sensitivity", type=float, default=0.97)
+    p_f2.add_argument(
+        "--calibrate-prior-bias",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     p_f2.add_argument("--policy", type=Path, default=Path("configs/gates/policy_gates.yaml"))
     p_f2.add_argument("--output-dir", type=Path, required=True)
     p_f2.set_defaults(func=_cmd_eval_phase2_fusion)
@@ -884,6 +904,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ei.add_argument("--tbp-calibration-weight", type=float, default=0.0)
     p_ei.add_argument("--min-site-positives", type=int, default=20)
+    p_ei.add_argument(
+        "--calibrate-prior-bias",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    p_ei.add_argument("--target-sensitivity", type=float, default=0.95)
     p_ei.add_argument("--champion-report", type=Path, default=None)
     p_ei.add_argument("--output-dir", type=Path, required=True)
     p_ei.set_defaults(func=_cmd_eval_inner_candidate)

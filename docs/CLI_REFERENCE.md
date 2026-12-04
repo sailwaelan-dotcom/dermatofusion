@@ -130,6 +130,8 @@ dermatofusion run-phase1-probes \
 - `--probe` (`logistic` | `logistic_l2` | `mlp` | `lgbm`, défaut `logistic`).
 - `--exclude-train-sites` *(str..., défaut `[]`)* : exclut certains clusters hospitaliers (ex. `vienna_queensland_milk` TBP) de l'entraînement du probe sans filtrer les sites de test.
 - `--hard-mimic-weight` *(float, défaut `1.0`)* : surpondération d'échantillons pour les cas `is_hard_benign_mimic` lors de l'ajustement du probe.
+- `--inner-cv-mode` (`patient_group` | `hospital_loho`, défaut `patient_group`) : sélectionne le découpage CV interne (groupes patients intra-site vs Leave-One-Hospital-Out strict par `hospital_cluster`).
+- `--calibrate-prior-bias / --no-calibrate-prior-bias` *(défaut `False`)* : ajuste conjointement `(T >= 1.0, bias)` par NLL binaire sur l'OOF pour réaligner le prior des probes pondérés (`class_weight="balanced"`) vers la prévalence clinique réelle.
 - `--n-bootstrap` *(int, défaut `500`)*, `--inner-folds` *(int, défaut `3`)*, `--cbr-top-k` *(int, défaut `5`)*.
 - `--save-artifacts / --no-save-artifacts` *(défaut `True`)* : sauvegarde prédictions Parquet + dossiers OOD/CBR par fold.
 - `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
@@ -201,7 +203,7 @@ dermatofusion eval-phase2-fusion \
 - `--extra-phase1-dirs` *(Path..., défaut `[]`)* : répertoires Phase 1 additionnels (ex. `EVA-02-Large`) agrégés dans la branche ViT avant fusion avec le CNN.
 - `--onnx-report` *(Path, défaut `None`)*, `--cnn-weight` *(float, défaut `0.5`)*, `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
 - `--fusion-mode` (`prob_mean` | `logit_mean`, défaut `prob_mean`), `--threshold-mode` (`branch_min` | `fused_oof_min_site`, défaut `branch_min`).
-- `--exclude-tbp-sites` *(str..., défaut `vienna_queensland_milk`)*, `--min-site-positives` *(int, défaut `20`)*, `--min-site-target-sensitivity` *(float, défaut `0.97`)*.
+- `--exclude-tbp-sites` *(str..., défaut `vienna_queensland_milk`)*, `--min-site-positives` *(int, défaut `20`)*, `--min-site-target-sensitivity` *(float, défaut `0.97`)*, `--calibrate-prior-bias / --no-calibrate-prior-bias` *(défaut `False`)*.
 
 ---
 
@@ -249,7 +251,7 @@ dermatofusion eval-inner-candidate \
 ```
 
 - `--registry`, `--splits`, `--track`, `--branch-oof` (`<name>=<path>`), `--output-dir` *(requis)*.
-- `--strategy` (`oof_logistic_stack` | `oof_logit_mean` | `fixed_weights`, défaut `oof_logistic_stack`), `--branch-weights` *(float, optionnel)*, `--exclude-tbp-sites` *(défaut `vienna_queensland_milk`)*, `--tbp-calibration-weight` *(float, défaut `0.0`)*, `--min-site-positives` *(int, défaut `20`)*, `--champion-report` *(Path, défaut `None`)*.
+- `--strategy` (`oof_logistic_stack` | `oof_logit_mean` | `fixed_weights`, défaut `oof_logistic_stack`), `--branch-weights` *(float, optionnel)*, `--exclude-tbp-sites` *(défaut `vienna_queensland_milk`)*, `--tbp-calibration-weight` *(float, défaut `0.0`)*, `--min-site-positives` *(int, défaut `20`)*, `--calibrate-prior-bias / --no-calibrate-prior-bias` *(défaut `False`)*, `--target-sensitivity` *(float, défaut `0.95`)*, `--champion-report` *(Path, défaut `None`)*.
 
 ---
 

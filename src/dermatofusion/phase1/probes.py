@@ -66,6 +66,7 @@ from dermatofusion.provenance import (
 )
 
 ProbeType = Literal["logistic", "logistic_l2", "mlp", "lgbm"]
+InnerCVMode = Literal["patient_group", "hospital_loho"]
 
 
 class SubCohortPhase1Result(BaseModel):
@@ -126,6 +127,8 @@ class Phase1ProbeReport(BaseModel):
     track_id: str
     eval_protocol: str
     probe_type: str
+    inner_cv_mode: str = "patient_group"
+    calibrate_prior_bias: bool = False
     backbone_keys: list[str] = Field(default_factory=list)
     weight_licenses: list[WeightLicense] = Field(default_factory=list)
     data_license_tiers: list[DataLicenseTier] = Field(default_factory=list)
@@ -148,7 +151,32 @@ def _build_inner_folds(
     group_id_by_isic: dict[str, str] | None,
     n_splits: int,
     seed: int,
+    inner_cv_mode: InnerCVMode = "patient_group",
+    hospital_by_isic: dict[str, str] | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
+    if inner_cv_mode == "hospital_loho":
+        by_hospital: dict[str, list[int]] = {}
+        for idx, rec in enumerate(train_records):
+            hosp = (
+                (hospital_by_isic.get(rec.isic_id) if hospital_by_isic else None)
+                or rec.hospital_cluster
+                or "unknown"
+            )
+            by_hospital.setdefault(str(hosp), []).append(idx)
+        if len(by_hospital) >= 2:
+            sorted_hosps = sorted(by_hospital)
+            loho_folds: list[tuple[np.ndarray, np.ndarray]] = []
+            for hold_h in sorted_hosps:
+                tr_list = [idx for h in sorted_hosps if h != hold_h for idx in by_hospital[h]]
+                loho_folds.append(
+                    (
+                        np.asarray(tr_list, dtype=np.int64),
+                        np.asarray(by_hospital[hold_h], dtype=np.int64),
+                    )
+                )
+            if all(len(tr) > 0 and len(np.unique(y_train[tr])) >= 2 for tr, _ in loho_folds):
+                return loho_folds
+
     n_pos = int(np.sum(y_train == 1))
     n_neg = int(np.sum(y_train == 0))
     eff_splits = min(n_splits, n_pos, n_neg)
@@ -268,9 +296,11 @@ def _compute_oof_and_fit_probe(
     *,
     probe_type: ProbeType,
     sample_weight: np.ndarray | None = None,
+    macro_fold_auc: bool = False,
     seed: int,
 ) -> tuple[np.ndarray, Any]:
     best_c = 1.0
+    best_oof: np.ndarray | None = None
     if probe_type in ("logistic", "logistic_l2") and inner_folds:
         c_grid = (0.1, 1.0, 5.0) if probe_type == "logistic_l2" else (0.01, 0.1, 1.0, 10.0)
         best_auc = -1.0
@@ -283,20 +313,36 @@ def _compute_oof_and_fit_probe(
                 w_sub = sample_weight[tr_idx] if sample_weight is not None else None
                 _fit_with_weight(est, X_train[tr_idx], y_train[tr_idx], w_sub)
                 oof_cand[va_idx] = est.predict_proba(X_train[va_idx])[:, 1]
-            auc = float(roc_auc_score(y_train, oof_cand))
+            if macro_fold_auc:
+                fold_aucs = [
+                    float(roc_auc_score(y_train[va_idx], oof_cand[va_idx]))
+                    for _, va_idx in inner_folds
+                    if len(np.unique(y_train[va_idx])) >= 2
+                ]
+                auc = (
+                    float(np.mean(fold_aucs))
+                    if fold_aucs
+                    else float(roc_auc_score(y_train, oof_cand))
+                )
+            else:
+                auc = float(roc_auc_score(y_train, oof_cand))
             if auc > best_auc:
                 best_auc = auc
                 best_c = c_cand
+                best_oof = oof_cand
 
     oof_probs = np.zeros(len(y_train), dtype=np.float64)
     if inner_folds:
-        for tr_idx, va_idx in inner_folds:
-            est = _make_binary_estimator(
-                probe_type, c_val=best_c, n_train=len(tr_idx), seed=seed
-            )
-            w_sub = sample_weight[tr_idx] if sample_weight is not None else None
-            _fit_with_weight(est, X_train[tr_idx], y_train[tr_idx], w_sub)
-            oof_probs[va_idx] = est.predict_proba(X_train[va_idx])[:, 1]
+        if best_oof is not None:
+            oof_probs = best_oof
+        else:
+            for tr_idx, va_idx in inner_folds:
+                est = _make_binary_estimator(
+                    probe_type, c_val=best_c, n_train=len(tr_idx), seed=seed
+                )
+                w_sub = sample_weight[tr_idx] if sample_weight is not None else None
+                _fit_with_weight(est, X_train[tr_idx], y_train[tr_idx], w_sub)
+                oof_probs[va_idx] = est.predict_proba(X_train[va_idx])[:, 1]
     else:
         est = _make_binary_estimator(probe_type, c_val=best_c, n_train=len(y_train), seed=seed)
         _fit_with_weight(est, X_train, y_train, sample_weight)
@@ -600,6 +646,8 @@ def run_phase1_probe_evaluation(
     min_subcohort_samples: int = 20,
     exclude_train_sites: Sequence[str] = (),
     hard_mimic_weight: float = 1.0,
+    inner_cv_mode: InnerCVMode = "patient_group",
+    calibrate_prior_bias: bool = False,
     seed: int = 42,
     artifacts_dir: Path | None = None,
 ) -> Phase1ProbeReport:
@@ -716,7 +764,13 @@ def run_phase1_probe_evaluation(
         X_test = sliced.X_test[te_mask]
 
         inner = _build_inner_folds(
-            tr_recs, y_train, group_id_by_isic=group_map, n_splits=inner_folds, seed=seed
+            tr_recs,
+            y_train,
+            group_id_by_isic=group_map,
+            n_splits=inner_folds,
+            seed=seed,
+            inner_cv_mode=inner_cv_mode,
+            hospital_by_isic={r.isic_id: r.hospital_cluster for r in tr_isic_recs},
         )
         train_sample_weight = (
             np.where(
@@ -733,6 +787,7 @@ def run_phase1_probe_evaluation(
             inner,
             probe_type=probe_type,
             sample_weight=train_sample_weight,
+            macro_fold_auc=(inner_cv_mode == "hospital_loho"),
             seed=seed,
         )
         oof_meta_probs, meta_est = _compute_oof_metadata(
@@ -740,8 +795,12 @@ def run_phase1_probe_evaluation(
         )
 
         # Calibration (T >= 1.0) & Thresholds strictly on train OOF
-        cal_summary = fit_temperature_scaling(oof_vis_raw, y_train)
-        oof_vis_cal = apply_temperature_scaling_array(oof_vis_raw, cal_summary.temperature)
+        cal_summary = fit_temperature_scaling(
+            oof_vis_raw, y_train, fit_bias=calibrate_prior_bias
+        )
+        oof_vis_cal = apply_temperature_scaling_array(
+            oof_vis_raw, cal_summary.temperature, bias=cal_summary.bias
+        )
         y_train_mel = np.array([r.is_melanoma for r in tr_recs], dtype=bool)
         thr_summary = fit_triage_thresholds(oof_vis_cal, y_train.astype(bool), y_train_mel)
 
@@ -753,7 +812,9 @@ def run_phase1_probe_evaluation(
 
         # Holdout test scoring
         test_vis_raw = np.asarray(vis_est.predict_proba(X_test)[:, 1], dtype=np.float64)
-        test_vis_cal = apply_temperature_scaling_array(test_vis_raw, cal_summary.temperature)
+        test_vis_cal = apply_temperature_scaling_array(
+            test_vis_raw, cal_summary.temperature, bias=cal_summary.bias
+        )
         test_meta_probs = meta_est.predict_proba(te_isic_recs)
         X_fus_te = np.column_stack(
             [probs_to_logits(test_vis_cal), probs_to_logits(test_meta_probs)]
@@ -976,6 +1037,8 @@ def run_phase1_probe_evaluation(
         track_id=track.track_id.value,
         eval_protocol=track.eval_protocol,
         probe_type=probe_type,
+        inner_cv_mode=inner_cv_mode,
+        calibrate_prior_bias=calibrate_prior_bias,
         backbone_keys=backbone_keys,
         weight_licenses=weight_licenses,
         data_license_tiers=sorted(all_seen_data_tiers, key=lambda t: t.value),

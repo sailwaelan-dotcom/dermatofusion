@@ -356,6 +356,42 @@ def test_inner_eval_tbp_isolation_and_cli(tmp_path: Path) -> None:
     assert (out_dir / "inner_eval_report.json").is_file()
     assert (out_dir / "inner_eval_report.md").is_file()
 
+    out_bias = tmp_path / "inner_out_bias"
+    rc_bias = cli_main(
+        [
+            "eval-inner-candidate",
+            "--registry",
+            str(reg_path),
+            "--splits",
+            str(splits_path),
+            "--track",
+            "configs/tracks/commercial_osi.yaml",
+            "--branch-oof",
+            f"cnn={cnn_path}",
+            f"dinov2={vit_path}",
+            "--strategy",
+            "oof_logit_mean",
+            "--branch-weights",
+            "0.6",
+            "0.4",
+            "--calibrate-prior-bias",
+            "--target-sensitivity",
+            "0.97",
+            "--min-site-positives",
+            "10",
+            "--output-dir",
+            str(out_bias),
+        ]
+    )
+    assert rc_bias == 0
+    import json
+
+    rep_bias = json.loads(
+        (out_bias / "inner_eval_report.json").read_text(encoding="utf-8")
+    )["summary"]
+    assert rep_bias["zero_outer_test_overlap"] is True
+    assert rep_bias["min_calibration_temperature"] >= 1.0
+
 
 def test_colab_backend_hitl_and_lifecycle_with_mock_runner(tmp_path: Path) -> None:
     script = tmp_path / "job.py"

@@ -596,3 +596,115 @@ def test_phase1_logistic_l2_exclude_train_sites_and_oof_export(tmp_path: Path) -
         "vision_cal_prob",
     }
     assert "vienna_queensland_milk" not in set(oof_tbl["hospital_cluster"].to_pylist())
+
+
+def test_fit_temperature_scaling_with_prior_bias_and_guard() -> None:
+    rng = np.random.default_rng(123)
+    # Imbalanced labels (8% positive) with prior-shifted balanced-like probabilities (~0.35 mean)
+    y = np.array([0] * 460 + [1] * 40, dtype=np.int64)
+    p_neg = np.clip(rng.beta(1.5, 3.0, size=460), 0.02, 0.90)
+    p_pos = np.clip(rng.beta(4.0, 1.5, size=40), 0.10, 0.99)
+    probs = np.concatenate([p_neg, p_pos])
+
+    cal = fit_temperature_scaling(probs, y, fit_bias=True)
+    assert cal.temperature >= 1.0
+    assert cal.bias < -0.5
+    assert cal.ece_after < cal.ece_before
+
+    cal_probs = apply_temperature_scaling_array(probs, cal.temperature, bias=cal.bias)
+    assert abs(float(np.mean(cal_probs)) - float(np.mean(y))) < 0.02
+
+    with pytest.raises(ValueError, match=">= 1.0"):
+        apply_temperature_scaling_array(probs, 0.9, bias=-1.0)
+
+
+def test_phase1_hospital_loho_inner_cv_and_prior_bias_cli(tmp_path: Path) -> None:
+    rng = np.random.default_rng(55)
+    records: list[ISICRecord] = []
+    # 4 sites: mskcc & hiba (outer holdouts), imperial_derm12345 & anonymous (train_pool)
+    sites = ["mskcc", "hiba", "imperial_derm12345", "anonymous"]
+    for s_idx, site in enumerate(sites):
+        for i in range(20):
+            # Imbalanced ~15% malignant so prior bias != 0 when class_weight="balanced"
+            is_mal = i < 3
+            records.append(
+                ISICRecord(
+                    isic_id=f"ISIC_HL_{s_idx}_{i:02d}",
+                    hospital_cluster=site,
+                    license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                    diagnosis_confirm_type="histopathology",
+                    fine_class=DiagnosisClass.MELANOMA if is_mal else DiagnosisClass.NEVUS,
+                    binary_malignant=is_mal,
+                    is_melanoma=is_mal,
+                    is_hard_benign_mimic=(not is_mal and i % 3 == 0),
+                    age_approx=60.0 if is_mal else 40.0,
+                    sex="male",
+                    anatom_site="trunk",
+                )
+            )
+
+    shards_dir = tmp_path / "shards"
+    build_webdataset_shards(
+        records,
+        lambda r: Image.new(
+            "RGB", (32, 32), (240, 20, 20) if r.binary_malignant else (20, 20, 240)
+        ),
+        shards_dir,
+        max_samples_per_shard=100,
+    )
+
+    class _LohoEnc:
+        def __init__(self) -> None:
+            self.spec = get_backbone_entry("dinov2_large_reg4")
+            self.model_id = self.spec.default_model_id
+            self.img_size = self.spec.default_img_size
+
+        def encode_pil_batch(self, images: list[Image.Image]) -> np.ndarray:
+            arr = rng.normal(0.0, 0.15, size=(len(images), 10)).astype(np.float32)
+            for idx, img in enumerate(images):
+                px = np.asarray(img, dtype=np.float32)
+                arr[idx, 0] = 3.0 if px[:, :, 0].mean() > px[:, :, 2].mean() else -3.0
+            return arr
+
+    emb_dir = tmp_path / "emb_d2"
+    extract_embeddings_from_shards(shards_dir, _LohoEnc(), emb_dir)
+    track = load_track_config(Path("configs/tracks/commercial_osi.yaml"))
+    unique_recs, dedup_audit = deduplicate_records(records, phash_max_hamming=-1)
+    split_manifest = build_leakage_free_splits(unique_recs, dedup_audit, track)
+
+    reg_path = tmp_path / "reg.parquet"
+    sp_path = tmp_path / "splits.json"
+    out_dir = tmp_path / "p1_loho_out"
+    records_to_parquet(unique_recs, reg_path)
+    sp_path.write_text(split_manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    rc = cli_main(
+        [
+            "run-phase1-probes",
+            "--registry",
+            str(reg_path),
+            "--splits",
+            str(sp_path),
+            "--track",
+            "configs/tracks/commercial_osi.yaml",
+            "--embeddings",
+            str(emb_dir),
+            "--probe",
+            "logistic_l2",
+            "--inner-cv-mode",
+            "hospital_loho",
+            "--calibrate-prior-bias",
+            "--n-bootstrap",
+            "20",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_dir / "phase1_probe_report.json").read_text(encoding="utf-8"))
+    assert rep["inner_cv_mode"] == "hospital_loho"
+    assert rep["calibrate_prior_bias"] is True
+    valid_folds = [f for f in rep["folds"] if f["calibration"] is not None]
+    assert valid_folds
+    assert all(f["calibration"]["temperature"] >= 1.0 for f in valid_folds)
+    assert any(abs(f["calibration"]["bias"]) > 1e-3 for f in valid_folds)

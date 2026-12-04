@@ -642,6 +642,7 @@ def test_phase2_fusion_logit_mean_multi_vit_and_fused_oof_thresholds(tmp_path: P
             "logit_mean",
             "--threshold-mode",
             "fused_oof_min_site",
+            "--calibrate-prior-bias",
             "--min-site-positives",
             "5",
             "--min-site-target-sensitivity",
@@ -654,6 +655,8 @@ def test_phase2_fusion_logit_mean_multi_vit_and_fused_oof_thresholds(tmp_path: P
     rep = json.loads((out_dir / "phase2_fusion_report.json").read_text(encoding="utf-8"))
     assert rep["fusion_mode"] == "logit_mean"
     assert rep["threshold_mode"] == "fused_oof_min_site"
+    assert rep["calibrate_prior_bias"] is True
+    assert rep["min_calibration_temperature"] >= 1.0
     assert set(rep["weight_licenses"]) == {WeightLicense.MIT.value, WeightLicense.APACHE_2_0.value}
     assert rep["gate_verdict"]["decision"] == "PASS"
     valid_folds = [f for f in rep["folds"] if f["ensemble_auroc_ci"] is not None]

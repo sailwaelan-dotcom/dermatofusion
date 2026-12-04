@@ -23,7 +23,7 @@ DermaFusion couples **2+ complementary vision branches** with a deterministic **
 | **Phase 1** | Multi-backbone embedding extractor (`DINOv2`, `EVA02-Large`, `DINOv3`, `MedSigLIP-448`, `DermLIP`, `PanDerm`), Foundation Probes, DeLong vs Metadata Floor, OOD, CBR, `T >= 1.0` & conformal calibration | **Ready** |
 | **System 1 & Governance** | `resolve_triage_decision`, `ProvenanceGuard`, 12 Policy-as-Code gates, Ed25519 `SignedModelBundle` | **Ready** |
 | **Phase 2** | End-to-end `ConvNeXtV2-Base` fine-tuning (`phase2/convnext_trainer.py`), multi-ViT + CNN logit fusion + System 1 (`fusion_eval.py`), ONNX export + parity (`<= 1e-4`), `package-bundle` Ed25519 CLI | **Executed on L4 (`macro_cnn=0.8563`); Promo 1/3 `macro_ens=0.8534` (`BLOCK_DEPLOY` on `sydney_rpa` sens)** |
-| **Phase 3** | Autonomous ML-Agentic Harness (`src/dermatofusion/experiments/`, SHA-256 immutable surface, Inner Cross-Site CV, Simpson veto, `experiments/ledger.jsonl` with 3-promotion quota, `ColabBackend`, `.agents/` workflow) | **Campaigns #1 & #2 done; External Promo `1/3` recorded (`2/3` left)** |
+| **Phase 3** | Autonomous ML-Agentic Harness (`src/dermatofusion/experiments/`, SHA-256 immutable surface, Inner Cross-Site CV, Simpson veto, `experiments/ledger.jsonl` with 3-promotion quota, `ColabBackend`, `.agents/` workflow) | **Campaigns #1–#3 ready; External Promo `1/3` recorded (`2/3` left)** |
 
 ## Documentation
 

@@ -65,14 +65,31 @@ def _combine_and_calibrate(
     *,
     strategy: CombineStrategy,
     weights: np.ndarray,
+    calibrate_prior_bias: bool = False,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray, float]:
+    min_temp = float("inf")
     if strategy == "fixed_weights":
         raw_tr = np.clip(P_tr @ weights, 1e-6, 1.0 - 1e-6)
         raw_te = np.clip(P_te @ weights, 1e-6, 1.0 - 1e-6)
     elif strategy == "oof_logit_mean":
-        z_tr = probs_to_logits(P_tr) @ weights
-        z_te = probs_to_logits(P_te) @ weights
+        if calibrate_prior_bias:
+            P_tr_aligned = np.empty_like(P_tr, dtype=np.float64)
+            P_te_aligned = np.empty_like(P_te, dtype=np.float64)
+            for j in range(P_tr.shape[1]):
+                bcal = fit_temperature_scaling(P_tr[:, j], y_tr, fit_bias=True)
+                min_temp = min(min_temp, max(1.0, float(bcal.temperature)))
+                P_tr_aligned[:, j] = apply_temperature_scaling_array(
+                    P_tr[:, j], bcal.temperature, bias=bcal.bias
+                )
+                P_te_aligned[:, j] = apply_temperature_scaling_array(
+                    P_te[:, j], bcal.temperature, bias=bcal.bias
+                )
+        else:
+            P_tr_aligned = P_tr
+            P_te_aligned = P_te
+        z_tr = np.clip(probs_to_logits(P_tr_aligned) @ weights, -40.0, 40.0)
+        z_te = np.clip(probs_to_logits(P_te_aligned) @ weights, -40.0, 40.0)
         raw_tr = np.clip(1.0 / (1.0 + np.exp(-z_tr)), 1e-6, 1.0 - 1e-6)
         raw_te = np.clip(1.0 / (1.0 + np.exp(-z_te)), 1e-6, 1.0 - 1e-6)
     elif strategy == "oof_logistic_stack":
@@ -90,10 +107,15 @@ def _combine_and_calibrate(
     else:
         raise ValueError(f"Unsupported inner combine strategy: {strategy}")
 
-    cal_summary = fit_temperature_scaling(raw_tr, y_tr)
-    cal_tr = apply_temperature_scaling_array(raw_tr, cal_summary.temperature)
-    cal_te = apply_temperature_scaling_array(raw_te, cal_summary.temperature)
-    return cal_tr, cal_te, float(cal_summary.temperature)
+    cal_summary = fit_temperature_scaling(raw_tr, y_tr, fit_bias=calibrate_prior_bias)
+    cal_tr = apply_temperature_scaling_array(
+        raw_tr, cal_summary.temperature, bias=cal_summary.bias
+    )
+    cal_te = apply_temperature_scaling_array(
+        raw_te, cal_summary.temperature, bias=cal_summary.bias
+    )
+    eff_temp = min(min_temp, max(1.0, float(cal_summary.temperature)))
+    return cal_tr, cal_te, eff_temp
 
 
 def _score_site(
@@ -173,6 +195,8 @@ def evaluate_inner_candidate(
     exclude_tbp_sites: Sequence[str] = ("vienna_queensland_milk",),
     tbp_calibration_weight: float = 0.0,
     min_site_positives: int = 20,
+    calibrate_prior_bias: bool = False,
+    target_sensitivity: float = 0.95,
     seed: int = 42,
 ) -> InnerEvalSummary:
     """Evaluate a Tier-1 post-hoc strategy strictly on common_train_pool."""
@@ -268,10 +292,17 @@ def evaluate_inner_candidate(
             P_all[te_idx],
             strategy=strategy,
             weights=w_arr,
+            calibrate_prior_bias=calibrate_prior_bias,
             seed=seed,
         )
         # Fit triage thresholds only on clinical samples unless TBP is explicitly weighted in
-        thr = fit_triage_thresholds(cal_tr, y_all[tr_idx], y_mel_all[tr_idx])
+        thr = fit_triage_thresholds(
+            cal_tr,
+            y_all[tr_idx],
+            y_mel_all[tr_idx],
+            malignant_min_sensitivity=target_sensitivity,
+            melanoma_min_sensitivity=target_sensitivity,
+        )
         site_res, safe_ok = _score_site(
             holdout,
             [aligned_recs[i] for i in te_idx],
@@ -300,9 +331,16 @@ def evaluate_inner_candidate(
             P_all[tbp_idx],
             strategy=strategy,
             weights=w_arr,
+            calibrate_prior_bias=calibrate_prior_bias,
             seed=seed,
         )
-        thr = fit_triage_thresholds(cal_tr, y_all[clin_idx], y_mel_all[clin_idx])
+        thr = fit_triage_thresholds(
+            cal_tr,
+            y_all[clin_idx],
+            y_mel_all[clin_idx],
+            malignant_min_sensitivity=target_sensitivity,
+            melanoma_min_sensitivity=target_sensitivity,
+        )
         tbp_res, _ = _score_site(
             tbp_name,
             [aligned_recs[i] for i in tbp_idx],

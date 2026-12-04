@@ -95,6 +95,7 @@ class Phase2FusionReport(BaseModel):
     cnn_weight: float
     fusion_mode: str = "prob_mean"
     threshold_mode: str = "branch_min"
+    calibrate_prior_bias: bool = False
     max_disagreement: float
     redistributable_weights: bool
     weight_licenses: list[WeightLicense] = Field(default_factory=list)
@@ -197,6 +198,7 @@ def evaluate_phase2_fusion(
     exclude_tbp_sites: Sequence[str] = ("vienna_queensland_milk",),
     min_site_positives: int = 20,
     min_site_target_sensitivity: float = 0.97,
+    calibrate_prior_bias: bool = False,
     max_disagreement: float = 0.30,
     policy: PolicyGateConfig | None = None,
     n_bootstrap: int = 500,
@@ -422,11 +424,18 @@ def evaluate_phase2_fusion(
                         p_ens_val_raw = _fuse_probabilities(
                             [p_val_cnn, *p_val_vits], ens_weights, fusion_mode=fusion_mode
                         )
-                        ens_cal = fit_temperature_scaling(p_ens_val_raw, y_val_int)
+                        ens_cal = fit_temperature_scaling(
+                            p_ens_val_raw, y_val_int, fit_bias=calibrate_prior_bias
+                        )
                         t_ens = max(1.0, float(ens_cal.temperature))
+                        b_ens = float(ens_cal.bias)
                         min_temp = min(min_temp, t_ens)
-                        p_ens_val = apply_temperature_scaling_array(p_ens_val_raw, t_ens)
-                        p_ens = apply_temperature_scaling_array(p_ens_raw, t_ens)
+                        p_ens_val = apply_temperature_scaling_array(
+                            p_ens_val_raw, t_ens, bias=b_ens
+                        )
+                        p_ens = apply_temperature_scaling_array(
+                            p_ens_raw, t_ens, bias=b_ens
+                        )
                         fus_logit = 0.7 * probs_to_logits(p_ens) + 0.3 * probs_to_logits(p_meta)
                         p_fus = apply_temperature_scaling_array(
                             1.0 / (1.0 + np.exp(-fus_logit)), 1.0
@@ -684,6 +693,7 @@ def evaluate_phase2_fusion(
         cnn_weight=cnn_weight,
         fusion_mode=fusion_mode,
         threshold_mode=threshold_mode,
+        calibrate_prior_bias=calibrate_prior_bias,
         max_disagreement=max_disagreement,
         redistributable_weights=prov.redistributable_weights,
         weight_licenses=weight_licenses,

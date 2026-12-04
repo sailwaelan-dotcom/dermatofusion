@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 import numpy as np
 from pydantic import BaseModel
-from scipy.optimize import minimize_scalar
+from scipy.optimize import minimize, minimize_scalar
 
 from dermatofusion.data.taxonomy import DiagnosisClass
 from dermatofusion.decision.resolver import _MALIGNANT_CLASSES
@@ -18,6 +18,7 @@ class CalibrationSummary(BaseModel):
     """Logit temperature scaling summary with hard T >= 1.0 invariant."""
 
     temperature: float
+    bias: float = 0.0
     ece_before: float
     ece_after: float
     brier_before: float
@@ -44,32 +45,67 @@ def probs_to_logits(probs: np.ndarray) -> np.ndarray:
     return np.asarray(np.log(p / (1.0 - p)), dtype=np.float64)
 
 
-def apply_temperature_scaling_array(probs: np.ndarray, temperature: float) -> np.ndarray:
-    """Apply logit temperature scaling with hard T >= 1.0 guard."""
+def apply_temperature_scaling_array(
+    probs: np.ndarray,
+    temperature: float,
+    *,
+    bias: float = 0.0,
+) -> np.ndarray:
+    """Apply logit temperature scaling (and optional prior bias) with hard T >= 1.0 guard."""
     if temperature < 1.0:
         raise ValueError("temperature must be >= 1.0")
-    logits = probs_to_logits(probs) / float(temperature)
+    logits = probs_to_logits(probs) / float(temperature) + float(bias)
     logits = np.clip(logits, -40.0, 40.0)
     return np.asarray(1.0 / (1.0 + np.exp(-logits)), dtype=np.float64)
 
 
-def fit_temperature_scaling(oof_probs: np.ndarray, y_true: np.ndarray) -> CalibrationSummary:
-    """Fit scalar temperature T >= 1.0 minimizing binary NLL on out-of-fold probabilities."""
+def fit_temperature_scaling(
+    oof_probs: np.ndarray,
+    y_true: np.ndarray,
+    *,
+    fit_bias: bool = False,
+) -> CalibrationSummary:
+    """Fit scalar temperature T >= 1.0 (and optional bias) minimizing binary NLL on OOF probs."""
     p = np.clip(np.asarray(oof_probs, dtype=np.float64), 1e-6, 1.0 - 1e-6)
     y = np.asarray(y_true, dtype=np.float64)
     logits = probs_to_logits(p)
 
-    def _nll(temp: float) -> float:
-        scaled = np.clip(logits / temp, -40.0, 40.0)
-        q = np.clip(1.0 / (1.0 + np.exp(-scaled)), 1e-7, 1.0 - 1e-7)
-        return float(-np.mean(y * np.log(q) + (1.0 - y) * np.log(1.0 - q)))
+    if not fit_bias:
 
-    res = minimize_scalar(_nll, bounds=(1.0, 10.0), method="bounded")
-    temp = max(1.0, float(res.x))
-    cal = apply_temperature_scaling_array(p, temp)
+        def _nll(temp: float) -> float:
+            scaled = np.clip(logits / temp, -40.0, 40.0)
+            q = np.clip(1.0 / (1.0 + np.exp(-scaled)), 1e-7, 1.0 - 1e-7)
+            return float(-np.mean(y * np.log(q) + (1.0 - y) * np.log(1.0 - q)))
+
+        res = minimize_scalar(_nll, bounds=(1.0, 10.0), method="bounded")
+        temp = max(1.0, float(res.x))
+        bias = 0.0
+    elif len(np.unique(y)) < 2:
+        temp = 1.0
+        bias = 0.0
+    else:
+
+        def _nll_tb(params: np.ndarray) -> float:
+            t_val = max(1.0, float(params[0]))
+            b_val = float(params[1])
+            scaled = np.clip(logits / t_val + b_val, -40.0, 40.0)
+            q = np.clip(1.0 / (1.0 + np.exp(-scaled)), 1e-7, 1.0 - 1e-7)
+            return float(-np.mean(y * np.log(q) + (1.0 - y) * np.log(1.0 - q)))
+
+        res_tb = minimize(
+            _nll_tb,
+            x0=np.array([1.2, 0.0], dtype=np.float64),
+            bounds=[(1.0, 10.0), (-10.0, 10.0)],
+            method="L-BFGS-B",
+        )
+        temp = max(1.0, float(res_tb.x[0]))
+        bias = float(res_tb.x[1])
+
+    cal = apply_temperature_scaling_array(p, temp, bias=bias)
 
     return CalibrationSummary(
         temperature=round(temp, 6),
+        bias=round(bias, 6),
         ece_before=round(expected_calibration_error(y, p), 6),
         ece_after=round(expected_calibration_error(y, cal), 6),
         brier_before=round(float(np.mean((p - y) ** 2)), 6),
