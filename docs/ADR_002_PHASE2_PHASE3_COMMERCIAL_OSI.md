@@ -122,4 +122,4 @@ L'audit diagnostique (sans aucun tuning sur test) montre que la fenêtre faisabl
 
 1. **Acquis** : `macro_ensemble = 0,8570` (`+0,1589` vs métadonnées), calibration ECE `< 0,016`, OOD `1,0`, parité ONNX `4e-8`, `0` fuite, `0` contamination de licence.
 2. **Limites ouvertes** : `ConvNeXtV2-Base (2 epochs, 384 px, entraîné avec 35k tuiles TBP)` + probes ViT linéaires plafonnent à `0,796–0,802` en `hard_biopsy` et `0,649` sur `sydney_rpa_clinical`.
-3. **Décision** : La dernière promotion externe (`1/3`) sur `commercial_osi` est **gelée** en attente d'un éventuel ré-entraînement Palier 2 GPU (`ConvNeXtV2-Base` 5 epochs cliniques sans TBP). Le projet bascule vers l'audit scientifique complet de la piste **`research_sota`** (5-fold LOHO sur les `152 944` images).
+3. **Décision** : La dernière promotion externe (`1/3`) sur `commercial_osi` est **préservée** pour évaluer un ré-entraînement Palier 2 GPU L4 (`ConvNeXtV2-Base` v2 : 5 epochs cliniques sans tuiles TBP `vienna_queensland_milk`, `hard_mimic_weight = 2.0`, validation `--val-mode cross_site` et calibration `(T >= 1.0, bias)`).

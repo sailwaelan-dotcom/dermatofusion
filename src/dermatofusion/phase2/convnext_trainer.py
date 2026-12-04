@@ -55,6 +55,13 @@ class ConvNeXtTrainConfig(BaseModel):
     seed: int = 42
     num_workers: int = 2
     val_fraction: float = 0.15
+    exclude_train_sites: list[str] = Field(default_factory=list)
+    hard_mimic_weight: float = 1.0
+    val_mode: Literal["patient_group", "cross_site"] = "patient_group"
+    val_min_site_positives: int = 20
+    val_num_sites: int = 2
+    calibrate_prior_bias: bool = False
+    use_scale_jitter: bool = False
     max_train_samples: int | None = None
     max_test_samples: int | None = None
 
@@ -73,6 +80,8 @@ class FoldConvNeXtResult(BaseModel):
     test_auprc: float | None = None
     test_hard_biopsy_auroc: float | None = None
     calibration_temperature: float = 1.0
+    calibration_bias: float = 0.0
+    val_sites: list[str] = Field(default_factory=list)
     checkpoint_path: str
     checkpoint_sha256: str
     onnx_path: str | None = None
@@ -115,8 +124,41 @@ def _split_train_val_indices(
     *,
     group_id_by_isic: dict[str, str] | None,
     val_fraction: float,
+    val_mode: Literal["patient_group", "cross_site"] = "patient_group",
+    val_min_site_positives: int = 20,
+    val_num_sites: int = 2,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if val_mode == "cross_site":
+        by_site: dict[str, list[int]] = {}
+        for idx, rec in enumerate(records):
+            by_site.setdefault(rec.hospital_cluster, []).append(idx)
+        qualifying: list[tuple[int, int, str, list[int]]] = []
+        for s_name, idxs in by_site.items():
+            ys = y[idxs]
+            n_mal = int(np.sum(ys == 1))
+            if n_mal >= val_min_site_positives and np.any(ys == 0):
+                qualifying.append((n_mal, len(idxs), s_name, idxs))
+        if len(qualifying) >= val_num_sites + 1:
+            qualifying.sort(key=lambda item: (item[0], item[1], item[2]))
+            va_sites = {item[2] for item in qualifying[:val_num_sites]}
+            tr_list = [
+                idx for idx, rec in enumerate(records) if rec.hospital_cluster not in va_sites
+            ]
+            va_list = [
+                idx for idx, rec in enumerate(records) if rec.hospital_cluster in va_sites
+            ]
+            tr_arr = np.asarray(tr_list, dtype=np.int64)
+            va_arr = np.asarray(va_list, dtype=np.int64)
+            if (
+                len(tr_arr) > 0
+                and len(va_arr) > 0
+                and len(np.unique(y[tr_arr])) >= 2
+                and len(np.unique(y[va_arr])) >= 2
+                and int(np.sum(y[tr_arr] == 1)) >= int(0.5 * int(np.sum(y == 1)))
+            ):
+                return tr_arr, va_arr
+
     n_splits = max(2, round(1.0 / max(0.05, min(0.5, val_fraction))))
     if group_id_by_isic:
         groups = np.array([group_id_by_isic.get(r.isic_id, f"isic:{r.isic_id}") for r in records])
@@ -171,7 +213,7 @@ def _make_tar_dataset_class(torch_mod: Any) -> type[Any]:
     class _TarImageDataset(torch_mod.utils.data.Dataset):
         def __init__(
             self,
-            items: Sequence[tuple[str, int]],
+            items: Sequence[tuple[str, int] | tuple[str, int, float]],
             image_index: dict[str, tuple[Path, int, int]],
             transform: Any,
         ) -> None:
@@ -183,8 +225,13 @@ def _make_tar_dataset_class(torch_mod: Any) -> type[Any]:
         def __len__(self) -> int:
             return len(self._items)
 
-        def __getitem__(self, idx: int) -> tuple[Any, Any]:
-            isic_id, label = self._items[idx]
+        def __getitem__(self, idx: int) -> tuple[Any, Any, Any]:
+            item = self._items[idx]
+            if len(item) == 3:
+                isic_id, label, weight = item
+            else:
+                isic_id, label = item
+                weight = 1.0
             tar_path, offset, size = self._image_index[isic_id]
             fh = self._file_handles.get(tar_path)
             if fh is None:
@@ -195,7 +242,7 @@ def _make_tar_dataset_class(torch_mod: Any) -> type[Any]:
             with Image.open(io.BytesIO(raw)) as img:
                 rgb = img.convert("RGB")
                 tensor = self._transform(rgb)
-            return tensor, np.float32(label)
+            return tensor, np.float32(label), np.float32(weight)
 
         def __del__(self) -> None:
             for fh in getattr(self, "_file_handles", {}).values():
@@ -255,7 +302,8 @@ def _predict_loader(
     model.eval()
     probs: list[np.ndarray] = []
     with torch_mod.inference_mode():
-        for x, _ in loader:
+        for batch in loader:
+            x = batch[0]
             x_dev = x.to(device, non_blocking=True)
             with _autocast_ctx(torch_mod, device, amp_dtype):
                 logits = model(x_dev).reshape(-1)
@@ -307,13 +355,21 @@ def train_convnext_folds(
     filter_set = set(fold_filter) if fold_filter else None
 
     mean, std = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+    if cfg.use_scale_jitter and hasattr(transforms, "RandomResizedCrop"):
+        resize_tf = transforms.RandomResizedCrop(
+            (cfg.img_size, cfg.img_size), scale=(0.75, 1.0), ratio=(0.9, 1.1)
+        )
+        jitter_tf = transforms.ColorJitter(0.2, 0.2, 0.2, 0.03)
+    else:
+        resize_tf = transforms.Resize((cfg.img_size, cfg.img_size))
+        jitter_tf = transforms.ColorJitter(0.1, 0.1, 0.1, 0.02)
     train_tf = transforms.Compose(
         [
-            transforms.Resize((cfg.img_size, cfg.img_size)),
+            resize_tf,
             transforms.RandomHorizontalFlip(),
             transforms.RandomVerticalFlip(),
             transforms.RandomRotation(90),
-            transforms.ColorJitter(0.1, 0.1, 0.1, 0.02),
+            jitter_tf,
             transforms.ToTensor(),
             transforms.Normalize(mean, std),
         ]
@@ -365,6 +421,7 @@ def train_convnext_folds(
                 fold_results.append(cached)
                 continue
 
+        excluded_sites = set(cfg.exclude_train_sites)
         tr_all = [
             records_by_id[i]
             for i in fold.train_isic_ids
@@ -372,6 +429,7 @@ def train_convnext_folds(
             and i in image_index
             and records_by_id[i].binary_malignant is not None
             and records_by_id[i].license_tier in allowed_tiers
+            and records_by_id[i].hospital_cluster not in excluded_sites
         ]
         te_all = [
             records_by_id[i]
@@ -388,11 +446,29 @@ def train_convnext_folds(
 
         y_all = np.array([1 if r.binary_malignant else 0 for r in tr_all], dtype=np.int64)
         tr_idx, va_idx = _split_train_val_indices(
-            tr_all, y_all, group_id_by_isic=group_map, val_fraction=cfg.val_fraction, seed=cfg.seed
+            tr_all,
+            y_all,
+            group_id_by_isic=group_map,
+            val_fraction=cfg.val_fraction,
+            val_mode=cfg.val_mode,
+            val_min_site_positives=cfg.val_min_site_positives,
+            val_num_sites=cfg.val_num_sites,
+            seed=cfg.seed,
         )
-        tr_items = [(tr_all[i].isic_id, int(y_all[i])) for i in tr_idx]
-        va_items = [(tr_all[i].isic_id, int(y_all[i])) for i in va_idx]
-        te_items = [(r.isic_id, 1 if r.binary_malignant else 0) for r in te_all]
+        va_sites_arr = [tr_all[i].hospital_cluster for i in va_idx]
+        val_sites_unique = sorted(set(va_sites_arr))
+        tr_items = [
+            (
+                tr_all[i].isic_id,
+                int(y_all[i]),
+                float(cfg.hard_mimic_weight)
+                if (cfg.hard_mimic_weight != 1.0 and tr_all[i].is_hard_benign_mimic)
+                else 1.0,
+            )
+            for i in tr_idx
+        ]
+        va_items = [(tr_all[i].isic_id, int(y_all[i]), 1.0) for i in va_idx]
+        te_items = [(r.isic_id, 1 if r.binary_malignant else 0, 1.0) for r in te_all]
 
         tr_loader = torch_mod.utils.data.DataLoader(
             ds_cls(tr_items, image_index, train_tf),
@@ -424,11 +500,11 @@ def train_convnext_folds(
             model.set_grad_checkpointing(True)
         model.to(eff_device)
 
-        n_pos = max(1, sum(lbl for _, lbl in tr_items))
+        n_pos = max(1, sum(item[1] for item in tr_items))
         n_neg = max(1, len(tr_items) - n_pos)
         pos_w_val = min(5.0, math.sqrt(n_neg / n_pos))
         pos_w = torch_mod.tensor([pos_w_val], device=eff_device)
-        criterion = torch_mod.nn.BCEWithLogitsLoss(pos_weight=pos_w)
+        criterion = torch_mod.nn.BCEWithLogitsLoss(pos_weight=pos_w, reduction="none")
 
         head_fc = getattr(getattr(model, "head", None), "fc", None)
         if head_fc is not None and getattr(head_fc, "bias", None) is not None:
@@ -467,19 +543,21 @@ def train_convnext_folds(
             start_epoch = int(st["epoch"]) + 1
             best_val_auc = float(st["best_val_auroc"])
 
-        y_va = np.array([lbl for _, lbl in va_items], dtype=np.int64)
+        y_va = np.array([item[1] for item in va_items], dtype=np.int64)
         for epoch in range(start_epoch, cfg.epochs):
             t0 = time.monotonic()
             running_loss = 0.0
             n_steps = 0
             model.train()
             optimizer.zero_grad(set_to_none=True)
-            for step, (xb, yb) in enumerate(tr_loader, start=1):
+            for step, (xb, yb, wb) in enumerate(tr_loader, start=1):
                 xb = xb.to(eff_device, non_blocking=True)
                 yb = yb.to(eff_device, dtype=torch_mod.float32, non_blocking=True)
+                wb = wb.to(eff_device, dtype=torch_mod.float32, non_blocking=True)
                 with _autocast_ctx(torch_mod, eff_device, amp_dtype):
                     logits = model(xb).reshape(-1)
-                raw_loss = criterion(logits.float(), yb)
+                per_sample = criterion(logits.float(), yb)
+                raw_loss = (per_sample * wb).sum() / torch_mod.clamp(wb.sum(), min=1e-6)
                 loss = raw_loss / max(1, cfg.grad_accum_steps)
                 loss.backward()
                 running_loss += float(raw_loss.detach().cpu().item())
@@ -498,7 +576,21 @@ def train_convnext_folds(
                     )
 
             val_probs = _predict_loader(model, va_loader, torch_mod, eff_device, amp_dtype)
-            val_auc = safe_auroc(y_va, val_probs)
+            site_auc_str = ""
+            if cfg.val_mode == "cross_site" and len(val_sites_unique) >= 2:
+                site_aucs: list[float] = []
+                parts: list[str] = []
+                for vs in val_sites_unique:
+                    mask_vs = np.array([s == vs for s in va_sites_arr], dtype=bool)
+                    if np.any(mask_vs) and len(np.unique(y_va[mask_vs])) >= 2:
+                        s_auc = safe_auroc(y_va[mask_vs], val_probs[mask_vs])
+                        site_aucs.append(s_auc)
+                        parts.append(f"{vs}={s_auc:.4f}")
+                val_auc = float(np.mean(site_aucs)) if site_aucs else safe_auroc(y_va, val_probs)
+                if parts:
+                    site_auc_str = f" [{' | '.join(parts)}]"
+            else:
+                val_auc = safe_auroc(y_va, val_probs)
             if val_auc > best_val_auc:
                 best_val_auc = val_auc
                 _atomic_torch_save(
@@ -516,7 +608,7 @@ def train_convnext_folds(
             print(
                 f"[{fold.holdout_site}] epoch {epoch + 1}/{cfg.epochs} DONE: "
                 f"train_loss={running_loss / max(1, n_steps):.4f} "
-                f"val_auroc={val_auc:.4f} best={best_val_auc:.4f} "
+                f"val_auroc={val_auc:.4f}{site_auc_str} best={best_val_auc:.4f} "
                 f"({time.monotonic() - t0:.1f}s)",
                 flush=True,
             )
@@ -535,8 +627,12 @@ def train_convnext_folds(
         best_state = torch_mod.load(str(best_ckpt), map_location=eff_device, weights_only=True)
         model.load_state_dict(best_state["model_state_dict"])
         val_probs = _predict_loader(model, va_loader, torch_mod, eff_device, amp_dtype)
-        cal_summary = fit_temperature_scaling(val_probs, y_va)
-        val_cal = apply_temperature_scaling_array(val_probs, cal_summary.temperature)
+        cal_summary = fit_temperature_scaling(
+            val_probs, y_va, fit_bias=cfg.calibrate_prior_bias
+        )
+        val_cal = apply_temperature_scaling_array(
+            val_probs, cal_summary.temperature, bias=cal_summary.bias
+        )
         _save_cnn_predictions_parquet(
             val_pred_file,
             [tr_all[i].isic_id for i in va_idx],
@@ -546,9 +642,11 @@ def train_convnext_folds(
             is_melanoma=[bool(tr_all[i].is_melanoma) for i in va_idx],
         )
 
-        y_te = np.array([lbl for _, lbl in te_items], dtype=np.int64)
+        y_te = np.array([item[1] for item in te_items], dtype=np.int64)
         te_raw = _predict_loader(model, te_loader, torch_mod, eff_device, amp_dtype)
-        te_cal = apply_temperature_scaling_array(te_raw, cal_summary.temperature)
+        te_cal = apply_temperature_scaling_array(
+            te_raw, cal_summary.temperature, bias=cal_summary.bias
+        )
         _save_cnn_predictions_parquet(
             pred_file,
             [r.isic_id for r in te_all],
@@ -593,6 +691,8 @@ def train_convnext_folds(
             test_auprc=te_auprc,
             test_hard_biopsy_auroc=te_hard,
             calibration_temperature=cal_summary.temperature,
+            calibration_bias=cal_summary.bias,
+            val_sites=val_sites_unique,
             checkpoint_path=str(best_ckpt),
             checkpoint_sha256=sha256_file(best_ckpt),
             onnx_path=onnx_path_str,

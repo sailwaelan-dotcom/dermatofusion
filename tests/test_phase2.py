@@ -664,3 +664,111 @@ def test_phase2_fusion_logit_mean_multi_vit_and_fused_oof_thresholds(tmp_path: P
         f["threshold_source"].startswith("fused_oof_min_site")
         for f in valid_folds
     )
+
+
+def test_convnext_cross_site_val_split_and_cli_flags() -> None:
+    from dermatofusion.cli import build_parser
+    from dermatofusion.phase2.convnext_trainer import _split_train_val_indices
+
+    # 3 sites: site_a (22 mal), site_b (25 mal), site_c (200 mal)
+    records: list[ISICRecord] = []
+    for idx in range(50):
+        records.append(
+            ISICRecord(
+                isic_id=f"A_{idx:03d}",
+                hospital_cluster="site_a",
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                binary_malignant=(idx < 22),
+            )
+        )
+    for idx in range(60):
+        records.append(
+            ISICRecord(
+                isic_id=f"B_{idx:03d}",
+                hospital_cluster="site_b",
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                binary_malignant=(idx < 25),
+            )
+        )
+    for idx in range(300):
+        records.append(
+            ISICRecord(
+                isic_id=f"C_{idx:03d}",
+                hospital_cluster="site_c",
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                binary_malignant=(idx < 200),
+            )
+        )
+    y = np.array([1 if r.binary_malignant else 0 for r in records], dtype=np.int64)
+
+    tr_idx, va_idx = _split_train_val_indices(
+        records,
+        y,
+        group_id_by_isic=None,
+        val_fraction=0.15,
+        val_mode="cross_site",
+        val_min_site_positives=20,
+        val_num_sites=2,
+        seed=42,
+    )
+    tr_sites = {records[i].hospital_cluster for i in tr_idx}
+    va_sites = {records[i].hospital_cluster for i in va_idx}
+    assert tr_sites == {"site_c"}
+    assert va_sites == {"site_a", "site_b"}
+    assert int(np.sum(y[tr_idx] == 1)) >= int(0.5 * int(np.sum(y == 1)))
+
+    # Fallback when fewer than val_num_sites + 1 qualifying sites exist
+    tr_fb, va_fb = _split_train_val_indices(
+        records,
+        y,
+        group_id_by_isic=None,
+        val_fraction=0.15,
+        val_mode="cross_site",
+        val_min_site_positives=20,
+        val_num_sites=3,
+        seed=42,
+    )
+    assert len(tr_fb) > 0 and len(va_fb) > 0
+
+    cfg = ConvNeXtTrainConfig(
+        exclude_train_sites=["vienna_queensland_milk"],
+        hard_mimic_weight=2.0,
+        val_mode="cross_site",
+        val_min_site_positives=20,
+        val_num_sites=2,
+        calibrate_prior_bias=True,
+        use_scale_jitter=True,
+    )
+    assert cfg.val_mode == "cross_site" and cfg.use_scale_jitter is True
+
+    parser = build_parser()
+    parsed = parser.parse_args(
+        [
+            "train-convnext",
+            "--shards-dir",
+            "shards",
+            "--registry",
+            "reg.parquet",
+            "--splits",
+            "splits.json",
+            "--track",
+            "track.yaml",
+            "--output-dir",
+            "out",
+            "--exclude-train-sites",
+            "vienna_queensland_milk",
+            "--hard-mimic-weight",
+            "2.0",
+            "--val-mode",
+            "cross_site",
+            "--val-min-site-positives",
+            "20",
+            "--val-num-sites",
+            "2",
+            "--calibrate-prior-bias",
+            "--use-scale-jitter",
+        ]
+    )
+    assert parsed.val_mode == "cross_site"
+    assert parsed.calibrate_prior_bias is True
+    assert parsed.use_scale_jitter is True

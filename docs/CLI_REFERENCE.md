@@ -170,6 +170,10 @@ dermatofusion train-convnext \
 - `--epochs` *(int, défaut `6`)*, `--batch-size` *(int, défaut `16`)*, `--grad-accum` *(int, défaut `2`)*.
 - `--backbone-lr` *(float, défaut `3e-5`)*, `--head-lr` *(float, défaut `3e-4`)*.
 - `--precision` (`auto` | `bf16` | `fp16` | `fp32`, défaut `auto`), `--num-workers` *(int, défaut `2`)*.
+- `--exclude-train-sites` *(str..., défaut `[]`)* : exclut certains clusters hospitaliers (ex. `vienna_queensland_milk` TBP) du jeu d'entraînement CNN sans filtrer les sites de test.
+- `--hard-mimic-weight` *(float, défaut `1.0`)* : pondération des cas `is_hard_benign_mimic` dans `BCEWithLogitsLoss`.
+- `--val-mode` (`patient_group` | `cross_site`, défaut `patient_group`), `--val-min-site-positives` *(int, défaut `20`)*, `--val-num-sites` *(int, défaut `2`)* : sélectionne une validation inter-hôpitaux (`cross_site`) sur les plus petits sites qualifiants pour le choix du meilleur checkpoint et la calibration.
+- `--calibrate-prior-bias / --no-calibrate-prior-bias` *(défaut `False`)*, `--use-scale-jitter / --no-use-scale-jitter` *(défaut `False`)* : active respectivement l'ajustement conjoint `(T >= 1.0, bias)` sur validation et `RandomResizedCrop(scale=(0.75, 1.0))` + `ColorJitter` renforcé.
 - `--grad-checkpointing / --no-grad-checkpointing` *(défaut `True`)*, `--resume / --no-resume` *(défaut `True`)*, `--export-onnx / --no-export-onnx` *(défaut `True`)*.
 - `--max-train-samples`, `--max-test-samples` *(int, défaut `None`)*.
 

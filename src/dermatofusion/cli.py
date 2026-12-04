@@ -425,6 +425,13 @@ def _cmd_train_convnext(args: argparse.Namespace) -> int:
         precision=args.precision,
         grad_checkpointing=args.grad_checkpointing,
         num_workers=args.num_workers,
+        exclude_train_sites=args.exclude_train_sites,
+        hard_mimic_weight=args.hard_mimic_weight,
+        val_mode=args.val_mode,
+        val_min_site_positives=args.val_min_site_positives,
+        val_num_sites=args.val_num_sites,
+        calibrate_prior_bias=args.calibrate_prior_bias,
+        use_scale_jitter=args.use_scale_jitter,
         max_train_samples=args.max_train_samples,
         max_test_samples=args.max_test_samples,
     )
@@ -813,6 +820,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_cn.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
     p_cn.add_argument("--grad-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     p_cn.add_argument("--num-workers", type=int, default=2)
+    p_cn.add_argument("--exclude-train-sites", nargs="*", default=[])
+    p_cn.add_argument("--hard-mimic-weight", type=float, default=1.0)
+    p_cn.add_argument(
+        "--val-mode",
+        choices=["patient_group", "cross_site"],
+        default="patient_group",
+    )
+    p_cn.add_argument("--val-min-site-positives", type=int, default=20)
+    p_cn.add_argument("--val-num-sites", type=int, default=2)
+    p_cn.add_argument(
+        "--calibrate-prior-bias",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    p_cn.add_argument(
+        "--use-scale-jitter",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     p_cn.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p_cn.add_argument("--export-onnx", action=argparse.BooleanOptionalAction, default=True)
     p_cn.add_argument("--max-train-samples", type=int, default=None)
