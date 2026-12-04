@@ -114,9 +114,9 @@ Tout échantillon `UNKNOWN_FORBIDDEN` est rejeté sur **toutes** les pistes. Sur
 ### 5.2 Foundation Probes & Test de DeLong (`src/dermatofusion/phase1/probes.py`)
 `run_phase1_probe_evaluation` exécute par fold (externe ou LOHO) :
 1. Validation `ProvenanceGuard` complète.
-2. CV interne sur le train (`StratifiedGroupKFold` groupé par `group_id_by_isic`, repli `StratifiedKFold`) pour générer des prédictions **out-of-fold (OOF)** sans fuite pour `logistic` (grille `C ∈ {0.01, 0.1, 1.0, 10.0}`), `mlp` ou `lgbm`, ainsi que pour `MetadataOnlyBaseline`.
-3. Calibration de température (`T >= 1.0`) et sélection des seuils (`tau_green_max`, `tau_red_min`) **strictement sur les OOF du train**.
-4. Fusion tardive logistique sur `(logit_vision_cal, logit_metadata)`.
+2. CV interne sur le train (`StratifiedGroupKFold` groupé par `group_id_by_isic`, repli `StratifiedKFold`) pour générer des prédictions **out-of-fold (OOF)** sans fuite pour `logistic` (grille `C ∈ {0.01, 0.1, 1.0, 10.0}`), `logistic_l2` (normalisation $L_2$ + grille `C ∈ {0.1, 1.0, 5.0}` avec support `--exclude-train-sites` et `--hard-mimic-weight`), `mlp` ou `lgbm`, ainsi que pour `MetadataOnlyBaseline`.
+3. Calibration de température (`T >= 1.0`) et sélection des seuils (`tau_green_max`, `tau_red_min`) **strictement sur les OOF du train** (avec export atomique `fold_<site>_oof_predictions.parquet` lorsque `--save-artifacts` est actif).
+4. Fusion tardive logistique sur `(logit_vision_cal, logit_metadata)`. Pour la Phase 2 (`src/dermatofusion/phase2/fusion_eval.py`), `evaluate_phase2_fusion` supporte plusieurs répertoires Phase 1 (`--extra-phase1-dirs`), la fusion en espace logit (`--fusion-mode logit_mean`) et la calibration des seuils directement sur les OOF fusionnés par minimum inter-sites cliniques (`--threshold-mode fused_oof_min_site`, TBP exclus).
 5. Évaluation sur le fold holdout : AUROC avec IC 95 % bootstrap stratifié, AUPRC, pAUC@0.80, test de **DeLong apparié (Sun & Xu 2014)** contre `MetadataOnlyBaseline`, sous-groupes histopathologie & hard-mimics (`vision_only_hard_biopsy_auroc`), sensibilité/spécificité/NPV@13%, prédiction conformale multiclasse, OOD, CBR, audit fail-safe atomique et stratification automatique par sous-cohorte (`SubCohortPhase1Result`) dès qu'un holdout mélange plusieurs modalités/institutions (ex. `MEL-SELF` mobile vs `Sydney RPA Hospital` clinique).
 
 ### 5.3 Calibration, Ensembles Conformaux, OOD & CBR
