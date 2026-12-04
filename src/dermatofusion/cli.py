@@ -360,6 +360,10 @@ def _cmd_run_phase1_probes(args: argparse.Namespace) -> int:
         hard_mimic_weight=args.hard_mimic_weight,
         inner_cv_mode=args.inner_cv_mode,
         calibrate_prior_bias=args.calibrate_prior_bias,
+        threshold_mode=args.threshold_mode,
+        min_site_positives=args.min_site_positives,
+        min_site_target_sensitivity=args.min_site_target_sensitivity,
+        conformal_max_samples=args.conformal_max_samples,
         artifacts_dir=artifacts_dir,
     )
     save_phase1_probe_report(report, args.output_dir)
@@ -767,6 +771,14 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    p_p1.add_argument(
+        "--threshold-mode",
+        choices=["pooled", "min_site"],
+        default="pooled",
+    )
+    p_p1.add_argument("--min-site-positives", type=int, default=20)
+    p_p1.add_argument("--min-site-target-sensitivity", type=float, default=0.95)
+    p_p1.add_argument("--conformal-max-samples", type=int, default=None)
     p_p1.add_argument("--n-bootstrap", type=int, default=500)
     p_p1.add_argument("--inner-folds", type=int, default=3)
     p_p1.add_argument("--cbr-top-k", type=int, default=5)

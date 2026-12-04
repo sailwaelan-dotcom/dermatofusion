@@ -67,6 +67,7 @@ from dermatofusion.provenance import (
 
 ProbeType = Literal["logistic", "logistic_l2", "mlp", "lgbm"]
 InnerCVMode = Literal["patient_group", "hospital_loho"]
+ProbeThresholdMode = Literal["pooled", "min_site"]
 
 
 class SubCohortPhase1Result(BaseModel):
@@ -128,6 +129,7 @@ class Phase1ProbeReport(BaseModel):
     eval_protocol: str
     probe_type: str
     inner_cv_mode: str = "patient_group"
+    threshold_mode: str = "pooled"
     calibrate_prior_bias: bool = False
     backbone_keys: list[str] = Field(default_factory=list)
     weight_licenses: list[WeightLicense] = Field(default_factory=list)
@@ -511,6 +513,7 @@ def _fit_eval_conformal(
     test_records: Sequence[EmbeddingRecord],
     inner_folds: list[tuple[np.ndarray, np.ndarray]],
     *,
+    max_samples: int | None = None,
     seed: int,
 ) -> tuple[float | None, float | None, float | None]:
     valid_tr_idx = [
@@ -541,6 +544,22 @@ def _fit_eval_conformal(
         return None, None, None
 
     class_to_int = {c: idx for idx, c in enumerate(classes)}
+    if max_samples is not None and len(tr_keep) > max_samples:
+        rng = np.random.default_rng(seed)
+        by_cls: dict[int, list[int]] = {}
+        for idx_k in tr_keep:
+            cls_id = class_to_int[DiagnosisClass(train_records[idx_k].fine_class)]
+            by_cls.setdefault(cls_id, []).append(idx_k)
+        n_tot = len(tr_keep)
+        sampled: list[int] = []
+        for cls_id in sorted(by_cls):
+            pool = by_cls[cls_id]
+            target = max(min(len(pool), 2), int(round(max_samples * len(pool) / n_tot)))
+            target = min(len(pool), target)
+            chosen = rng.choice(pool, size=target, replace=False)
+            sampled.extend(int(x) for x in chosen.tolist())
+        tr_keep = sorted(sampled)
+
     X_tr_m = X_train[tr_keep]
     y_tr_m = np.array(
         [class_to_int[DiagnosisClass(train_records[i].fine_class)] for i in tr_keep],
@@ -648,6 +667,10 @@ def run_phase1_probe_evaluation(
     hard_mimic_weight: float = 1.0,
     inner_cv_mode: InnerCVMode = "patient_group",
     calibrate_prior_bias: bool = False,
+    threshold_mode: ProbeThresholdMode = "pooled",
+    min_site_positives: int = 20,
+    min_site_target_sensitivity: float = 0.95,
+    conformal_max_samples: int | None = None,
     seed: int = 42,
     artifacts_dir: Path | None = None,
 ) -> Phase1ProbeReport:
@@ -802,7 +825,47 @@ def run_phase1_probe_evaluation(
             oof_vis_raw, cal_summary.temperature, bias=cal_summary.bias
         )
         y_train_mel = np.array([r.is_melanoma for r in tr_recs], dtype=bool)
-        thr_summary = fit_triage_thresholds(oof_vis_cal, y_train.astype(bool), y_train_mel)
+        if threshold_mode == "min_site":
+            by_site_tr: dict[str, list[int]] = {}
+            for idx_tr, rec_tr in enumerate(tr_isic_recs):
+                by_site_tr.setdefault(rec_tr.hospital_cluster, []).append(idx_tr)
+            site_thrs = []
+            for idxs_tr in by_site_tr.values():
+                ys_tr = y_train[idxs_tr]
+                if int(np.sum(ys_tr == 1)) >= min_site_positives and np.any(ys_tr == 0):
+                    site_thrs.append(
+                        fit_triage_thresholds(
+                            oof_vis_cal[idxs_tr],
+                            ys_tr.astype(bool),
+                            y_train_mel[idxs_tr],
+                            malignant_min_sensitivity=min_site_target_sensitivity,
+                            melanoma_min_sensitivity=min_site_target_sensitivity,
+                        )
+                    )
+            if site_thrs:
+                tau_g = min(t.tau_green_max for t in site_thrs)
+                tau_r = max(tau_g, min(t.tau_red_min for t in site_thrs))
+                op_oof = evaluate_operating_point(
+                    oof_vis_cal, y_train.astype(bool), y_train_mel, tau_g
+                )
+                thr_summary = TriageThresholdSummary(
+                    tau_green_max=round(tau_g, 6),
+                    tau_red_min=round(tau_r, 6),
+                    target_malignant_sensitivity=min_site_target_sensitivity,
+                    target_melanoma_sensitivity=min_site_target_sensitivity,
+                    oof_malignant_sensitivity=float(op_oof["malignant_sensitivity"] or 0.0),
+                    oof_melanoma_sensitivity=op_oof["melanoma_sensitivity"],
+                    oof_green_specificity=float(op_oof["green_specificity"] or 0.0),
+                    oof_green_npv_prevalence_13pct=float(
+                        op_oof["green_npv_prevalence_13pct"] or 0.0
+                    ),
+                )
+            else:
+                thr_summary = fit_triage_thresholds(
+                    oof_vis_cal, y_train.astype(bool), y_train_mel
+                )
+        else:
+            thr_summary = fit_triage_thresholds(oof_vis_cal, y_train.astype(bool), y_train_mel)
 
         # Late-fusion logistic model on OOF (vision_logit, meta_logit)
         X_fus_tr = np.column_stack(
@@ -850,7 +913,13 @@ def run_phase1_probe_evaluation(
         )
 
         conf_cov, conf_size, conf_amb = _fit_eval_conformal(
-            X_train, tr_recs, X_test, te_recs, inner, seed=seed
+            X_train,
+            tr_recs,
+            X_test,
+            te_recs,
+            inner,
+            max_samples=conformal_max_samples,
+            seed=seed,
         )
 
         # Provenance-enforced OOD & CBR on train embeddings
@@ -1038,6 +1107,7 @@ def run_phase1_probe_evaluation(
         eval_protocol=track.eval_protocol,
         probe_type=probe_type,
         inner_cv_mode=inner_cv_mode,
+        threshold_mode=threshold_mode,
         calibrate_prior_bias=calibrate_prior_bias,
         backbone_keys=backbone_keys,
         weight_licenses=weight_licenses,

@@ -708,3 +708,44 @@ def test_phase1_hospital_loho_inner_cv_and_prior_bias_cli(tmp_path: Path) -> Non
     assert valid_folds
     assert all(f["calibration"]["temperature"] >= 1.0 for f in valid_folds)
     assert any(abs(f["calibration"]["bias"]) > 1e-3 for f in valid_folds)
+
+    out_min = tmp_path / "p1_min_site_out"
+    rc_min = cli_main(
+        [
+            "run-phase1-probes",
+            "--registry",
+            str(reg_path),
+            "--splits",
+            str(sp_path),
+            "--track",
+            "configs/tracks/commercial_osi.yaml",
+            "--embeddings",
+            str(emb_dir),
+            "--probe",
+            "logistic_l2",
+            "--inner-cv-mode",
+            "hospital_loho",
+            "--calibrate-prior-bias",
+            "--threshold-mode",
+            "min_site",
+            "--min-site-positives",
+            "3",
+            "--min-site-target-sensitivity",
+            "0.95",
+            "--conformal-max-samples",
+            "25",
+            "--n-bootstrap",
+            "20",
+            "--output-dir",
+            str(out_min),
+        ]
+    )
+    assert rc_min == 0
+    rep_min = json.loads((out_min / "phase1_probe_report.json").read_text(encoding="utf-8"))
+    assert rep_min["threshold_mode"] == "min_site"
+    valid_min = [f for f in rep_min["folds"] if f["thresholds"] is not None]
+    assert valid_min
+    assert all(f["conformal_coverage"] is not None for f in valid_min)
+    by_fold_pooled = {f["holdout_site"]: f["thresholds"]["tau_green_max"] for f in valid_folds}
+    for f in valid_min:
+        assert f["thresholds"]["tau_green_max"] <= by_fold_pooled[f["holdout_site"]] + 1e-6

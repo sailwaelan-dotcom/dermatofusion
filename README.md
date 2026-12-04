@@ -29,6 +29,7 @@ DermaFusion couples **2+ complementary vision branches** with a deterministic **
 
 - **[Architecture Technique Détaillée](docs/ARCHITECTURE.md)** — Vision, Dual-Track, taxonomie, dédup 4 niveaux, Phase 1 (Probes/OOD/CBR/Calibration), System 1 & Policy Gates.
 - **[ADR-001 : Audit & Cleaning des 153k Données ISIC](docs/ADR_001_DATA_CLEANING.md)** — Retour d'expérience chiffré (33 collections, anti-percolation `pHash64`, quarantaine stricte, plancher métadonnées).
+- **[ADR-002 : Étude Empirique Phase 2 & Phase 3 (`commercial_osi`)](docs/ADR_002_PHASE2_PHASE3_COMMERCIAL_OSI.md)** — Traçabilité complète des campagnes #1–#3, Promotions `1–2/3` (`BLOCK_DEPLOY`), autopsie `sydney_rpa_clinical`, Paradoxe de Simpson et incidents Colab headless.
 - **[Runbook Google Colab (153k ISIC)](docs/COLAB_RUNBOOK.md)** — Procédure complète en 2 étapes (CPU puis GPU), Colab Secrets, reprise multi-VM et dépannage.
 - **[Référence CLI](docs/CLI_REFERENCE.md)** — Toutes les commandes `dermatofusion` et leurs options.
 - **[Politique de Sécurité](SECURITY.md)** — Règles RUO, hygiène des secrets/clés et confinement des données.

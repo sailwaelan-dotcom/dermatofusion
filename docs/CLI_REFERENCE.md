@@ -132,6 +132,8 @@ dermatofusion run-phase1-probes \
 - `--hard-mimic-weight` *(float, défaut `1.0`)* : surpondération d'échantillons pour les cas `is_hard_benign_mimic` lors de l'ajustement du probe.
 - `--inner-cv-mode` (`patient_group` | `hospital_loho`, défaut `patient_group`) : sélectionne le découpage CV interne (groupes patients intra-site vs Leave-One-Hospital-Out strict par `hospital_cluster`).
 - `--calibrate-prior-bias / --no-calibrate-prior-bias` *(défaut `False`)* : ajuste conjointement `(T >= 1.0, bias)` par NLL binaire sur l'OOF pour réaligner le prior des probes pondérés (`class_weight="balanced"`) vers la prévalence clinique réelle.
+- `--threshold-mode` (`pooled` | `min_site`, défaut `pooled`), `--min-site-positives` *(int, défaut `20`)*, `--min-site-target-sensitivity` *(float, défaut `0.95`)* : sélectionne `tau_green_max` soit sur le pool OOF global (`pooled`), soit au minimum conservateur par site d'entraînement qualifiant (`min_site`).
+- `--conformal-max-samples` *(int, défaut `None`)* : plafond optionnel de sous-échantillonnage stratifié déterministe sur l'ajustement conformal multiclasse (accélère les cohortes > 100k sur CPU).
 - `--n-bootstrap` *(int, défaut `500`)*, `--inner-folds` *(int, défaut `3`)*, `--cbr-top-k` *(int, défaut `5`)*.
 - `--save-artifacts / --no-save-artifacts` *(défaut `True`)* : sauvegarde prédictions Parquet + dossiers OOD/CBR par fold.
 - `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.

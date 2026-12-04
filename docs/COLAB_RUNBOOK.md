@@ -101,8 +101,14 @@ Consulte `MyDrive/dermatofusion/reports/phase1_*/phase1_probe_report.md` :
 
 ---
 
-## 7. Phase 3 — Boucle ML-Agentique Headless (`ColabBackend`)
+## 7. Phase 3 — Boucle ML-Agentique Headless (`ColabBackend`) & Incidents Connus
 
 L'adaptateur `ColabBackend` (`src/dermatofusion/experiments/backends.py`) sépare les deux paliers d'exécution sans aucun calcul ML sur le poste local :
 - **Palier 1 (`tier1_cpu`)** : provisionne une VM Colab CPU (`colab new -> upload -> exec -> download -> stop`), exécute `eval-inner-candidate` en validation interne hors tuiles TBP et coupe automatiquement la session en bloc `finally`.
 - **Palier 2 (`tier2_gpu`)** : bloqué mécaniquement par `HitlApprovalRequiredError` tant qu'un approbateur humain (`hitl_approved_by`) n'a pas validé le passage GPU ou la consommation d'une des 3 promotions externes.
+
+### Bonnes pratiques d'exploitation `google-colab-cli` (retours d'expérience ADR-002)
+- **Shadowing `/content/dermatofusion`** : toujours lancer les commandes Python distantes avec `cwd="/tmp"` et `PYTHONPATH="/content/dermatofusion/src"`, jamais depuis `/content`.
+- **Fichiers `> 100 Mo` (`embeddings.npy`)** : découper en chunks binaires de `16 MiB`, uploader séquentiellement, réassembler puis vérifier le `embeddings_sha256` avant de lancer le calcul.
+- **Isolation mémoire (`exit 137`)** : exécuter chaque commande `run-phase1-probes` / `eval-phase2-fusion` dans son propre `subprocess.run(...)` plutôt que dans un processus Python unique.
+- **Extinction garantie** : toujours enchaîner `uvx --from google-colab-cli colab --auth adc stop -s <session>` et vérifier `uvx --from google-colab-cli colab --auth adc ls` (`No active sessions found`).
