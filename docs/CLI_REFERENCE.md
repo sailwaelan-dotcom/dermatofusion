@@ -94,6 +94,8 @@ dermatofusion audit-splits \
 - `--registry` *(Path, requis)*, `--track` *(Path, requis)*, `--output-dir` *(Path, requis)*.
 - `--embeddings` *(Path, défaut `None`)* : store d'embeddings (dossier, `.npz` ou `.npy`) pour le Niveau 4 (et confirmation cosinus des arêtes `pHash`).
 - `--phash-max-hamming` *(int, défaut `2` avec `--embeddings`, sinon `-1` provisoire L1+L2)*, `--phash-confirm-cosine` *(float, défaut `0.96`)*, `--embedding-min-cosine` *(float, défaut `0.985`)*, `--max-visual-merge-size` *(int, défaut `1000`)*.
+- `--recanonicalize-hospitals / --no-recanonicalize-hospitals` *(défaut `False`)*, `--registry-out` *(Path, défaut `None`)* : recalcule les `hospital_cluster` à partir des règles courantes de `hospitals.py` (ex. séparation `mel_self_mobile`) et exporte un nouveau registre Parquet sans ré-ingérer l'API ISIC.
+- `--reuse-dedup-audit` *(Path, défaut `None`)* : réutilise un `dedup_audit.json` déjà vérifié (Niveau 4) pour régénérer un `split_manifest.json` propre à partir d'un registre recanonicalisé.
 
 ---
 
@@ -128,7 +130,8 @@ dermatofusion run-phase1-probes \
 - `--dedup-audit` *(Path, défaut `None`)* : active la CV interne groupée par `group_id_by_isic`.
 - `--ood-embeddings` *(Path..., défaut `None`)* : store(s) non-skin pour le benchmark d'abstention OOD.
 - `--probe` (`logistic` | `logistic_l2` | `mlp` | `lgbm`, défaut `logistic`).
-- `--exclude-train-sites` *(str..., défaut `[]`)* : exclut certains clusters hospitaliers (ex. `vienna_queensland_milk` TBP) de l'entraînement du probe sans filtrer les sites de test.
+- `--exclude-train-sites` *(str..., défaut `[]`)* : exclut certains clusters hospitaliers (ex. `vienna_queensland_milk` ou `mel_self_mobile`) de l'entraînement du probe sans filtrer les sites de test.
+- `--stress-test-sites` *(str..., défaut `[]`)* : exclut automatiquement ces sites de l'entraînement, de la CV interne, de la calibration et des seuils, puis les évalue séparément hors `macro_*` et hors `gate_verdict` (`StressTestSiteResult`).
 - `--hard-mimic-weight` *(float, défaut `1.0`)* : surpondération d'échantillons pour les cas `is_hard_benign_mimic` lors de l'ajustement du probe.
 - `--inner-cv-mode` (`patient_group` | `hospital_loho`, défaut `patient_group`) : sélectionne le découpage CV interne (groupes patients intra-site vs Leave-One-Hospital-Out strict par `hospital_cluster`).
 - `--calibrate-prior-bias / --no-calibrate-prior-bias` *(défaut `False`)* : ajuste conjointement `(T >= 1.0, bias)` par NLL binaire sur l'OOF pour réaligner le prior des probes pondérés (`class_weight="balanced"`) vers la prévalence clinique réelle.

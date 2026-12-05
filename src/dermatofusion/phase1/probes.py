@@ -43,6 +43,7 @@ from dermatofusion.eval.metrics import (
     bootstrap_metric_ci,
     delong_roc_test,
     evaluate_policy_gates,
+    expected_calibration_error,
     partial_auc_at_min_tpr,
     safe_auroc,
 )
@@ -83,6 +84,28 @@ class SubCohortPhase1Result(BaseModel):
     ood_abstention_rate: float | None = None
     malignant_sensitivity: float | None = None
     green_specificity: float | None = None
+
+
+class StressTestSiteResult(BaseModel):
+    """Out-of-distribution / non-clinical stress-test benchmark excluded from train and gates."""
+
+    site_name: str
+    evaluated_from_fold: str
+    n_samples: int
+    n_malignant: int
+    n_melanoma: int
+    n_histopath_malignant: int
+    vision_auroc: float | None = None
+    vision_auprc: float | None = None
+    metadata_auroc: float | None = None
+    auroc_gain_over_metadata: float | None = None
+    tau_green_max: float | None = None
+    malignant_sensitivity: float | None = None
+    melanoma_sensitivity: float | None = None
+    green_specificity: float | None = None
+    green_npv_prevalence_13pct: float | None = None
+    calibration_ece: float | None = None
+    note: str | None = None
 
 
 class FoldPhase1Result(BaseModel):
@@ -144,6 +167,7 @@ class Phase1ProbeReport(BaseModel):
     min_calibration_temperature: float | None = None
     policy_snapshot: dict[str, Any] = Field(default_factory=dict)
     gate_verdict: GateVerdict | None = None
+    stress_test_benchmarks: list[StressTestSiteResult] = Field(default_factory=list)
 
 
 def _build_inner_folds(
@@ -664,6 +688,7 @@ def run_phase1_probe_evaluation(
     cbr_top_k: int = 5,
     min_subcohort_samples: int = 20,
     exclude_train_sites: Sequence[str] = (),
+    stress_test_sites: Sequence[str] = (),
     hard_mimic_weight: float = 1.0,
     inner_cv_mode: InnerCVMode = "patient_group",
     calibrate_prior_bias: bool = False,
@@ -734,7 +759,10 @@ def run_phase1_probe_evaluation(
     pooled_meta: list[np.ndarray] = []
     all_seen_data_tiers: set[DataLicenseTier] = set()
 
-    excluded_sites = set(exclude_train_sites)
+    excluded_sites = {s.strip() for s in exclude_train_sites if s.strip()}
+    stress_site_set = {s.strip() for s in stress_test_sites if s.strip()}
+    excluded_sites |= stress_site_set
+    stress_test_results: list[StressTestSiteResult] = []
     for fold in split_manifest.folds:
         sliced = slice_fold_embeddings(dirs, fold, track=track, unnormalize=False)
         tr_mask = [
@@ -963,6 +991,106 @@ def run_phase1_probe_evaluation(
             min_samples=min_subcohort_samples,
         )
 
+        tr_id_set = {r.isic_id for r in tr_recs}
+        for st_site in sorted(stress_site_set):
+            st_mask = [
+                i
+                for i, r in enumerate(sliced.train_records)
+                if r.binary_malignant is not None
+                and r.isic_id in records_by_id
+                and records_by_id[r.isic_id].hospital_cluster == st_site
+            ]
+            if not st_mask:
+                continue
+            st_recs = [sliced.train_records[i] for i in st_mask]
+            st_isic_recs = [records_by_id[r.isic_id] for r in st_recs]
+            if {r.isic_id for r in st_recs} & tr_id_set:
+                raise RuntimeError(f"Stress-test site '{st_site}' leaked into train records.")
+            X_st = sliced.X_train[st_mask]
+            y_st = np.array([1 if r.binary_malignant else 0 for r in st_recs], dtype=np.int64)
+            y_st_mel = np.array([r.is_melanoma for r in st_recs], dtype=bool)
+            st_raw = np.asarray(vis_est.predict_proba(X_st)[:, 1], dtype=np.float64)
+            st_cal = apply_temperature_scaling_array(
+                st_raw, cal_summary.temperature, bias=cal_summary.bias
+            )
+            st_meta = meta_est.predict_proba(st_isic_recs)
+            n_st_mal = int(np.sum(y_st == 1))
+            n_st_mel = int(np.sum(y_st_mel))
+            n_histo_mal = int(
+                sum(
+                    1
+                    for r in st_isic_recs
+                    if r.binary_malignant
+                    and (r.diagnosis_confirm_type or "").strip().lower() == "histopathology"
+                )
+            )
+            st_vis_auc = (
+                round(safe_auroc(y_st, st_cal), 6) if len(np.unique(y_st)) >= 2 else None
+            )
+            st_vis_auprc = (
+                round(float(average_precision_score(y_st, st_cal)), 6)
+                if len(np.unique(y_st)) >= 2
+                else None
+            )
+            st_meta_auc = (
+                round(safe_auroc(y_st, st_meta), 6) if len(np.unique(y_st)) >= 2 else None
+            )
+            st_gain = (
+                round(st_vis_auc - st_meta_auc, 6)
+                if st_vis_auc is not None and st_meta_auc is not None
+                else None
+            )
+            st_op = evaluate_operating_point(
+                st_cal, y_st.astype(bool), y_st_mel, thr_summary.tau_green_max
+            )
+            st_ece = (
+                round(expected_calibration_error(y_st, st_cal), 6)
+                if len(np.unique(y_st)) >= 2
+                else None
+            )
+            stress_test_results.append(
+                StressTestSiteResult(
+                    site_name=st_site,
+                    evaluated_from_fold=fold.fold_name,
+                    n_samples=len(st_recs),
+                    n_malignant=n_st_mal,
+                    n_melanoma=n_st_mel,
+                    n_histopath_malignant=n_histo_mal,
+                    vision_auroc=st_vis_auc,
+                    vision_auprc=st_vis_auprc,
+                    metadata_auroc=st_meta_auc,
+                    auroc_gain_over_metadata=st_gain,
+                    tau_green_max=thr_summary.tau_green_max,
+                    malignant_sensitivity=st_op["malignant_sensitivity"],
+                    melanoma_sensitivity=st_op["melanoma_sensitivity"],
+                    green_specificity=st_op["green_specificity"],
+                    green_npv_prevalence_13pct=st_op["green_npv_prevalence_13pct"],
+                    calibration_ece=st_ece,
+                    note="zero_histopath_malignant_consensus_only" if n_histo_mal == 0 else None,
+                )
+            )
+            if artifacts_dir is not None:
+                st_fus = np.asarray(
+                    fusion_clf.predict_proba(
+                        np.column_stack([probs_to_logits(st_cal), probs_to_logits(st_meta)])
+                    )[:, 1],
+                    dtype=np.float64,
+                )
+                st_pred_path = (
+                    artifacts_dir
+                    / f"fold_{fold.holdout_site}_stress_{st_site}_predictions.parquet"
+                )
+                _save_fold_predictions(
+                    st_pred_path,
+                    [r.isic_id for r in st_recs],
+                    y_st,
+                    st_cal,
+                    st_meta,
+                    st_fus,
+                    np.zeros(len(st_recs), dtype=np.float64),
+                    np.zeros(len(st_recs), dtype=bool),
+                )
+
         if artifacts_dir is not None:
             _save_fold_predictions(
                 artifacts_dir / f"fold_{fold.holdout_site}_predictions.parquet",
@@ -1122,6 +1250,7 @@ def run_phase1_probe_evaluation(
         min_calibration_temperature=min_temp,
         policy_snapshot=snapshot,
         gate_verdict=verdict,
+        stress_test_benchmarks=stress_test_results,
     )
 
 
@@ -1215,6 +1344,39 @@ def save_phase1_probe_report(report: Phase1ProbeReport, output_dir: Path) -> Non
                     f"({sc.n_test_malignant}) | {v_str} | {m_str} | {g_str} | {fu_str} | "
                     f"{ood_str} | {ms_str} |"
                 )
+
+    if report.stress_test_benchmarks:
+        lines.extend(
+            [
+                "",
+                "## Separate Stress-Test Benchmarks (Excluded from Train & Policy Gates)",
+                "",
+                "| Site | Fold Model | n (mal / histo_mal) | Vision AUROC | Meta AUROC | "
+                "Gain | Mal/Mel Sens @ tau | Green Spec | ECE | Note |",
+                "|---|---|---|---:|---:|---:|---|---:|---:|---|",
+            ]
+        )
+        for st in report.stress_test_benchmarks:
+            v_str = f"{st.vision_auroc:.4f}" if st.vision_auroc is not None else "N/A"
+            m_str = f"{st.metadata_auroc:.4f}" if st.metadata_auroc is not None else "N/A"
+            g_str = (
+                f"{st.auroc_gain_over_metadata:+.4f}"
+                if st.auroc_gain_over_metadata is not None
+                else "N/A"
+            )
+            ms_str = (
+                f"{st.malignant_sensitivity:.1%} / {st.melanoma_sensitivity:.1%}"
+                if st.malignant_sensitivity is not None and st.melanoma_sensitivity is not None
+                else "N/A"
+            )
+            gs_str = f"{st.green_specificity:.1%}" if st.green_specificity is not None else "N/A"
+            ece_str = f"{st.calibration_ece:.4f}" if st.calibration_ece is not None else "N/A"
+            lines.append(
+                f"| {st.site_name} | {st.evaluated_from_fold} | "
+                f"{st.n_samples} ({st.n_malignant} / {st.n_histopath_malignant}) | "
+                f"{v_str} | {m_str} | {g_str} | {ms_str} | {gs_str} | "
+                f"{ece_str} | {st.note or ''} |"
+            )
 
     if report.gate_verdict is not None:
         lines.extend(

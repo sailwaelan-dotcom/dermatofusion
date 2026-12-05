@@ -123,3 +123,18 @@ L'audit diagnostique (sans aucun tuning sur test) montre que la fenêtre faisabl
 1. **Acquis** : `macro_ensemble = 0,8570` (`+0,1589` vs métadonnées), calibration ECE `< 0,016`, OOD `1,0`, parité ONNX `4e-8`, `0` fuite, `0` contamination de licence.
 2. **Limites ouvertes** : `ConvNeXtV2-Base (2 epochs, 384 px, entraîné avec 35k tuiles TBP)` + probes ViT linéaires plafonnent à `0,796–0,802` en `hard_biopsy` et `0,649` sur `sydney_rpa_clinical`.
 3. **Décision** : La dernière promotion externe (`1/3`) sur `commercial_osi` est **préservée** pour évaluer un ré-entraînement Palier 2 GPU L4 (`ConvNeXtV2-Base` v2 : 5 epochs cliniques sans tuiles TBP `vienna_queensland_milk`, `hard_mimic_weight = 2.0`, validation `--val-mode cross_site` et calibration `(T >= 1.0, bias)`).
+
+---
+
+## 7. Erratum Factuel & Post-Scriptum Empirique (`ConvNeXtV2-Base` v2 sur A100)
+
+### 7.1 Erratum sur `vienna_queensland_milk` (`35 174` images `commercial_osi`)
+- **Erreur de diagnostic initiale** : les sections précédentes qualifiaient `vienna_queensland_milk` de « tuiles TBP 3D basse résolution ». Une vérification directe dans `data/registry.parquet` montre qu'il s'agit en réalité de **vraies photographies de dermatoscope contact non-polarisé haute résolution (`6000×4000 px`)** de l'Université du Queensland issues d'un suivi longitudinal (`34 306` images `serial imaging showing no change`, `19` cancers seulement = `0,05 %` de prévalence).
+
+### 7.2 Résultat de l'expérience Option A (`ConvNeXtV2-Base` v2, commit `213e1bc`, A100 40 Go, `21,03 CU`)
+L'entraînement `ConvNeXtV2-Base` v2 (`5` epochs, `384 px`, `--exclude-train-sites vienna_queensland_milk`, `--hard-mimic-weight 2.0`, `--val-mode cross_site`, `--calibrate-prior-bias`, `--use-scale-jitter`, parité ONNX `1e-8..4e-8`) a **régressé nettement en discrimination globale** par rapport à la v1 (et n'a donc **pas** été promu sur le quota externe `3/3`) :
+- **Macro `test_auroc` : `0,856254 (v1) → 0,814660 (v2)` (`-0,041594`)** :
+  - `holdout_mskcc` (`n_train = 52 491 → 23 824`) : `0,905871 → 0,838077` (`-0,067794`), `HB = 0,777876 → 0,756746` (`T = 6,0653`, `bias = -2,5375`), `mskcc` nommé chutant de `0,8732 → 0,7644` (`-0,1088`) faute de nævus bénins variés ;
+  - `holdout_hiba` (`n_train = 78 978 → 51 839`) : `0,946287 → 0,949429` (`+0,003142`), `HB = 0,891493 → 0,901905` (`+0,010412`) ;
+  - `holdout_sydney_rpa` (`n_train = 78 397 → 42 749`) : `0,716604 → 0,656473` (`-0,060131`), avec **`test_hard_biopsy_auroc` en hausse `0,690005 → 0,730088` (`+0,040083`)** et **`sydney_rpa_clinical` en hausse `0,6384 → 0,6875` (`+0,0491`)**, mais `mel_self_mobile` en baisse `0,8280 → 0,7784` (`-0,0496`).
+- **Suite** : le nettoyage structurel de `sydney_rpa` vs `mel_self_mobile` et la réévaluation propre sans exclure Queensland sont documentés dans [ADR_003_CLINICAL_SPLITS_AND_MELSELF_SEPARATION.md](ADR_003_CLINICAL_SPLITS_AND_MELSELF_SEPARATION.md).

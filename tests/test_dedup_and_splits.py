@@ -5,11 +5,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from dermatofusion.cli import main as cli_main
 from dermatofusion.data.dedup import (
     build_leakage_free_splits,
     compute_phash64,
     deduplicate_records,
     hamming_distance64,
+    load_split_manifest,
 )
 from dermatofusion.data.isic_client import ISICRecord, parquet_to_records, records_to_parquet
 from dermatofusion.provenance import DataLicenseTier, load_track_config
@@ -254,3 +256,59 @@ def test_dedup_calibrated_defaults_reject_anisotropic_false_positives() -> None:
     assert audit.group_id_by_isic["ISIC_TRUE_1"] == audit.group_id_by_isic["ISIC_TRUE_2"]
     assert audit.level3_phash_links == 1
     assert audit.level4_embedding_links == 0
+
+
+def test_cli_audit_splits_recanonicalize_and_reuse_dedup(tmp_path: Path) -> None:
+    recs = [
+        ISICRecord(
+            isic_id="ISIC_MS_1",
+            attribution="MEL-SELF Trial, https://www.sydney.edu.au/melself",
+            hospital_cluster="sydney_rpa",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+            source_collection_ids=[485],
+        ),
+        ISICRecord(
+            isic_id="ISIC_RPA_1",
+            attribution="Sydney Melanoma Diagnostic Center at Royal Prince Alfred Hospital",
+            hospital_cluster="sydney_rpa",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+            source_collection_ids=[215],
+        ),
+        ISICRecord(
+            isic_id="ISIC_MSK_1",
+            attribution="Memorial Sloan Kettering Cancer Center",
+            hospital_cluster="mskcc",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+            source_collection_ids=[163],
+        ),
+    ]
+    _, dedup_audit = deduplicate_records(recs, phash_max_hamming=-1)
+    reg_in = tmp_path / "reg_in.parquet"
+    reg_out = tmp_path / "reg_out.parquet"
+    audit_in = tmp_path / "dedup_audit.json"
+    sp_out = tmp_path / "splits_v2"
+    records_to_parquet(recs, reg_in)
+    audit_in.write_text(dedup_audit.model_dump_json(indent=2), encoding="utf-8")
+
+    rc = cli_main(
+        [
+            "audit-splits",
+            "--registry",
+            str(reg_in),
+            "--track",
+            "configs/tracks/commercial_osi.yaml",
+            "--recanonicalize-hospitals",
+            "--reuse-dedup-audit",
+            str(audit_in),
+            "--registry-out",
+            str(reg_out),
+            "--output-dir",
+            str(sp_out),
+        ]
+    )
+    assert rc == 0
+    assert reg_out.is_file()
+    manifest = load_split_manifest(sp_out / "split_manifest.json")
+    sydney_fold = next(f for f in manifest.folds if f.holdout_site == "sydney_rpa")
+    assert sydney_fold.test_isic_ids == ["ISIC_RPA_1"]
+    assert "ISIC_MS_1" in sydney_fold.train_isic_ids

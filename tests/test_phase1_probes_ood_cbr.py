@@ -749,3 +749,143 @@ def test_phase1_hospital_loho_inner_cv_and_prior_bias_cli(tmp_path: Path) -> Non
     by_fold_pooled = {f["holdout_site"]: f["thresholds"]["tau_green_max"] for f in valid_folds}
     for f in valid_min:
         assert f["thresholds"]["tau_green_max"] <= by_fold_pooled[f["holdout_site"]] + 1e-6
+
+
+def test_phase1_stress_test_sites_excluded_from_train_and_gates(tmp_path: Path) -> None:
+    rng = np.random.default_rng(123)
+    records: list[ISICRecord] = []
+    emb_list: list[np.ndarray] = []
+
+    def _add(isic_id: str, site: str, mal: bool, confirm: str) -> None:
+        records.append(
+            ISICRecord(
+                isic_id=isic_id,
+                hospital_cluster=site,
+                license_tier=DataLicenseTier.OSI_PERMISSIVE,
+                diagnosis_confirm_type=confirm,
+                fine_class=DiagnosisClass.MELANOMA if mal else DiagnosisClass.NEVUS,
+                binary_malignant=mal,
+                is_melanoma=mal,
+                is_hard_benign_mimic=(not mal and confirm == "histopathology"),
+                age_approx=55.0 if mal else 40.0,
+                sex="male",
+                anatom_site="posterior torso",
+                clin_size_long_diam_mm=6.0 if mal else 3.0,
+                patient_id=f"PAT_{isic_id}",
+            )
+        )
+        vec = rng.normal(0.0, 0.2, size=8).astype(np.float32)
+        vec[0] = 2.0 if mal else -2.0
+        vec /= np.linalg.norm(vec)
+        emb_list.append(vec)
+
+    for i in range(12):
+        _add(f"ISIC_MSK_{i}", "mskcc", i % 2 == 0, "histopathology")
+    for i in range(12):
+        _add(f"ISIC_ATH_{i}", "athens", i % 2 == 0, "histopathology")
+    for i in range(12):
+        _add(f"ISIC_MS_{i}", "mel_self_mobile", i < 4, "single image expert consensus")
+
+    shards_dir = tmp_path / "shards"
+    build_webdataset_shards(
+        records,
+        lambda r: Image.new(
+            "RGB", (32, 32), (240, 20, 20) if r.binary_malignant else (20, 20, 240)
+        ),
+        shards_dir,
+        max_samples_per_shard=100,
+    )
+    emb_by_id = {r.isic_id: v for r, v in zip(records, emb_list, strict=True)}
+
+    class _StressEncoder:
+        def __init__(self) -> None:
+            self.spec = get_backbone_entry("dinov2_large_reg4")
+            self.model_id = self.spec.default_model_id
+            self.img_size = self.spec.default_img_size
+
+        def encode_pil_batch(self, images: list[Image.Image]) -> np.ndarray:
+            arr = np.zeros((len(images), 8), dtype=np.float32)
+            for idx, img in enumerate(images):
+                px = np.asarray(img, dtype=np.float32)
+                arr[idx, 0] = 1.0 if px[0, 0, 0] > 128 else -1.0
+                arr[idx, 1:] = rng.normal(0.0, 0.05, size=7)
+            return arr
+
+    _ = emb_by_id
+    emb_dir = tmp_path / "emb_stress"
+    extract_embeddings_from_shards(shards_dir, _StressEncoder(), emb_dir)
+    comm_osi = load_track_config(Path("configs/tracks/commercial_osi.yaml"))
+    unique_recs, dedup_audit = deduplicate_records(records, phash_max_hamming=-1)
+    manifest = build_leakage_free_splits(unique_recs, dedup_audit, comm_osi)
+
+    reg_path = tmp_path / "reg.parquet"
+    sp_path = tmp_path / "split_manifest.json"
+    records_to_parquet(unique_recs, reg_path)
+    sp_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    out_base = tmp_path / "out_base"
+    out_stress = tmp_path / "out_stress"
+    assert (
+        cli_main(
+            [
+                "run-phase1-probes",
+                "--registry",
+                str(reg_path),
+                "--splits",
+                str(sp_path),
+                "--track",
+                "configs/tracks/commercial_osi.yaml",
+                "--embeddings",
+                str(emb_dir),
+                "--probe",
+                "logistic_l2",
+                "--exclude-train-sites",
+                "mel_self_mobile",
+                "--n-bootstrap",
+                "20",
+                "--output-dir",
+                str(out_base),
+            ]
+        )
+        == 0
+    )
+    assert (
+        cli_main(
+            [
+                "run-phase1-probes",
+                "--registry",
+                str(reg_path),
+                "--splits",
+                str(sp_path),
+                "--track",
+                "configs/tracks/commercial_osi.yaml",
+                "--embeddings",
+                str(emb_dir),
+                "--probe",
+                "logistic_l2",
+                "--stress-test-sites",
+                "mel_self_mobile",
+                "--n-bootstrap",
+                "20",
+                "--output-dir",
+                str(out_stress),
+            ]
+        )
+        == 0
+    )
+
+    rep_base = json.loads((out_base / "phase1_probe_report.json").read_text(encoding="utf-8"))
+    rep_stress = json.loads((out_stress / "phase1_probe_report.json").read_text(encoding="utf-8"))
+    assert rep_stress["macro_vision_auroc"] == rep_base["macro_vision_auroc"]
+    assert rep_stress["gate_verdict"] == rep_base["gate_verdict"]
+    assert len(rep_stress["stress_test_benchmarks"]) == 1
+    st = rep_stress["stress_test_benchmarks"][0]
+    assert st["site_name"] == "mel_self_mobile"
+    assert st["n_samples"] == 12
+    assert st["n_histopath_malignant"] == 0
+    assert st["note"] == "zero_histopath_malignant_consensus_only"
+    st_parquet = out_stress / "artifacts" / "fold_mskcc_stress_mel_self_mobile_predictions.parquet"
+    assert st_parquet.is_file()
+    md_text = (out_stress / "phase1_probe_report.md").read_text(encoding="utf-8")
+    assert "Separate Stress-Test Benchmarks" in md_text
+    assert "mel_self_mobile" in md_text

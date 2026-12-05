@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from dermatofusion.data.isic_client import ISICRecord
 
 NAMED_LOHO_FIVE_CLUSTERS = (
     "barcelona",
@@ -26,7 +30,8 @@ _BARCELONA_COLLECTION_IDS = frozenset({249})
 _VIENNA_QUEENSLAND_COLLECTION_IDS = frozenset({212, 424, 425})
 _MSKCC_COLLECTION_IDS = frozenset({163, 216, 218, 286, 287, 288, 289, 290, 413})
 _HIBA_COLLECTION_IDS = frozenset({175, 176, 251})
-_SYDNEY_COLLECTION_IDS = frozenset({215, 485})
+_SYDNEY_COLLECTION_IDS = frozenset({215})
+_MEL_SELF_COLLECTION_IDS = frozenset({485})
 _IMPERIAL_COLLECTION_IDS = frozenset({399})
 _IDS_BALD_COLLECTION_IDS = frozenset({410})
 _CHILE_SK_COLLECTION_IDS = frozenset({534})
@@ -80,6 +85,13 @@ def canonicalize_hospital(
         cluster = "mskcc"
     elif any(kw in norm for kw in ("italiano de buenos aires", "hiba")):
         cluster = "hiba"
+    elif (
+        "mel-self" in norm
+        or "melself" in norm
+        or bool(coll_ids & _MEL_SELF_COLLECTION_IDS)
+    ):
+        cluster = "mel_self_mobile"
+        warning = "patient_mobile_teledermoscopy_no_malignant_biopsy"
     elif any(
         kw in norm
         for kw in (
@@ -131,3 +143,23 @@ def canonicalize_hospital(
         is_commercial_external_site=cluster in COMMERCIAL_THREE_SITES,
         train_only_warning=warning,
     )
+
+
+def recanonicalize_records(
+    records: Sequence[ISICRecord],
+) -> tuple[list[ISICRecord], dict[str, int]]:
+    """Recompute hospital_cluster on existing ISICRecords without re-ingesting ISIC API."""
+    updated: list[ISICRecord] = []
+    transitions: dict[str, int] = {}
+    for rec in records:
+        new_cluster = canonicalize_hospital(
+            rec.attribution,
+            source_collection_ids=rec.source_collection_ids,
+        ).cluster
+        if new_cluster != rec.hospital_cluster:
+            key = f"{rec.hospital_cluster}->{new_cluster}"
+            transitions[key] = transitions.get(key, 0) + 1
+            updated.append(rec.model_copy(update={"hospital_cluster": new_cluster}))
+        else:
+            updated.append(rec)
+    return updated, dict(sorted(transitions.items()))

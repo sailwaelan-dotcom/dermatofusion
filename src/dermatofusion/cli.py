@@ -23,8 +23,10 @@ from dermatofusion.data.dedup import (
     build_leakage_free_splits,
     deduplicate_records,
     load_split_manifest,
+    merge_exact_isic_ids,
     save_split_manifest,
 )
+from dermatofusion.data.hospitals import recanonicalize_records
 from dermatofusion.data.isic_client import (
     DEFAULT_KEY_COLLECTION_IDS,
     ISICArchiveClient,
@@ -141,7 +143,30 @@ def _cmd_audit_splits(args: argparse.Namespace) -> int:
     records = parquet_to_records(args.registry)
     track = load_track_config(args.track)
 
-    if args.embeddings is not None:
+    if args.recanonicalize_hospitals:
+        records, transitions = recanonicalize_records(records)
+        print(f"Recanonicalized hospital clusters: {transitions or 'none'}")
+    if args.registry_out is not None:
+        records_to_parquet(records, args.registry_out)
+        print(f"Saved updated registry -> {args.registry_out}")
+
+    if args.reuse_dedup_audit is not None:
+        unique_records, _ = merge_exact_isic_ids(records)
+        dedup_audit = DedupAuditResult.model_validate_json(
+            args.reuse_dedup_audit.read_text(encoding="utf-8")
+        )
+        allowed_tiers = set(track.allowed_data_tiers)
+        missing_ids = [
+            r.isic_id
+            for r in unique_records
+            if r.license_tier in allowed_tiers and r.isic_id not in dedup_audit.group_id_by_isic
+        ]
+        if missing_ids:
+            raise ValueError(
+                f"Dedup audit '{args.reuse_dedup_audit}' missing {len(missing_ids)} "
+                f"eligible isic_ids (first={missing_ids[0]})"
+            )
+    elif args.embeddings is not None:
         eff_phash_hamming = 2 if args.phash_max_hamming is None else args.phash_max_hamming
         unique_ids = sorted({r.isic_id for r in records})
         emb_matrix, present_mask = load_aligned_embeddings(
@@ -357,6 +382,7 @@ def _cmd_run_phase1_probes(args: argparse.Namespace) -> int:
         inner_folds=args.inner_folds,
         cbr_top_k=args.cbr_top_k,
         exclude_train_sites=args.exclude_train_sites,
+        stress_test_sites=args.stress_test_sites,
         hard_mimic_weight=args.hard_mimic_weight,
         inner_cv_mode=args.inner_cv_mode,
         calibrate_prior_bias=args.calibrate_prior_bias,
@@ -701,6 +727,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_spl.add_argument("--phash-confirm-cosine", type=float, default=0.96)
     p_spl.add_argument("--embedding-min-cosine", type=float, default=0.985)
     p_spl.add_argument("--max-visual-merge-size", type=int, default=1000)
+    p_spl.add_argument(
+        "--recanonicalize-hospitals",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    p_spl.add_argument("--registry-out", type=Path, default=None)
+    p_spl.add_argument("--reuse-dedup-audit", type=Path, default=None)
     p_spl.add_argument("--output-dir", type=Path, required=True)
     p_spl.set_defaults(func=_cmd_audit_splits)
 
@@ -767,6 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="logistic",
     )
     p_p1.add_argument("--exclude-train-sites", nargs="*", default=[])
+    p_p1.add_argument("--stress-test-sites", nargs="*", default=[])
     p_p1.add_argument("--hard-mimic-weight", type=float, default=1.0)
     p_p1.add_argument(
         "--inner-cv-mode",

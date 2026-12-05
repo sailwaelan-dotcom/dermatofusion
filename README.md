@@ -22,14 +22,15 @@ DermaFusion couples **2+ complementary vision branches** with a deterministic **
 | **Phase 0** | ISIC v2 client, 33 key collections, `diagnosis_1`-first taxonomy, hospital canonicalization, parallel resumable 512px WebDataset shards, 4-level dedup, `MetadataOnlyBaseline` | **Verified (152,944 imgs / 102 shards)** |
 | **Phase 1** | Multi-backbone embedding extractor (`DINOv2`, `EVA02-Large`, `DINOv3`, `MedSigLIP-448`, `DermLIP`, `PanDerm`), Foundation Probes, DeLong vs Metadata Floor, OOD, CBR, `T >= 1.0` & conformal calibration | **Ready** |
 | **System 1 & Governance** | `resolve_triage_decision`, `ProvenanceGuard`, 12 Policy-as-Code gates, Ed25519 `SignedModelBundle` | **Ready** |
-| **Phase 2** | End-to-end `ConvNeXtV2-Base` fine-tuning (`phase2/convnext_trainer.py`), multi-ViT + CNN logit fusion + System 1 (`fusion_eval.py`), ONNX export + parity (`<= 1e-4`), `package-bundle` Ed25519 CLI | **Executed on L4 (`macro_cnn=0.8563`); Promo 2/3 `macro_ens=0.8570` (`BLOCK_DEPLOY`: `hard_biopsy=0.7959`, `sydney_rpa` sens)** |
-| **Phase 3** | Autonomous ML-Agentic Harness (`src/dermatofusion/experiments/`, SHA-256 immutable surface, Inner Cross-Site CV, Simpson veto, `experiments/ledger.jsonl` with 3-promotion quota, `ColabBackend`, `.agents/` workflow) | **Campaigns #1–#3 done; External Promos `2/3` recorded (`1/3` left)** |
+| **Phase 2** | End-to-end `ConvNeXtV2-Base` fine-tuning (`phase2/convnext_trainer.py`), multi-ViT + CNN logit fusion + System 1 (`fusion_eval.py`), ONNX export + parity (`<= 1e-4`), `package-bundle` Ed25519 CLI | **Executed (v1 L4 `0.8563`; v2 A100 `0.8147`; Promo 2/3 `0.8570` `BLOCK_DEPLOY`)** |
+| **Phase 3 & Splits v2** | Autonomous ML-Agentic Harness (`src/dermatofusion/experiments/`, SHA-256 immutable surface, `experiments/ledger.jsonl`), `mel_self_mobile` separation (`hospitals.py`) & `--stress-test-sites` | **Campaigns #1–#3, Promos `2/3` (`1/3` left) & `commercial_osi_v2` Phase 1 audited (ADR-003)** |
 
 ## Documentation
 
 - **[Architecture Technique Détaillée](docs/ARCHITECTURE.md)** — Vision, Dual-Track, taxonomie, dédup 4 niveaux, Phase 1 (Probes/OOD/CBR/Calibration), System 1 & Policy Gates.
 - **[ADR-001 : Audit & Cleaning des 153k Données ISIC](docs/ADR_001_DATA_CLEANING.md)** — Retour d'expérience chiffré (33 collections, anti-percolation `pHash64`, quarantaine stricte, plancher métadonnées).
-- **[ADR-002 : Étude Empirique Phase 2 & Phase 3 (`commercial_osi`)](docs/ADR_002_PHASE2_PHASE3_COMMERCIAL_OSI.md)** — Traçabilité complète des campagnes #1–#3, Promotions `1–2/3` (`BLOCK_DEPLOY`), autopsie `sydney_rpa_clinical`, Paradoxe de Simpson et incidents Colab headless.
+- **[ADR-002 : Étude Empirique Phase 2 & Phase 3 (`commercial_osi`)](docs/ADR_002_PHASE2_PHASE3_COMMERCIAL_OSI.md)** — Traçabilité complète des campagnes #1–#3, Promotions `1–2/3` (`BLOCK_DEPLOY`), erratum Queensland + Option A `v2`, et incidents Colab headless.
+- **[ADR-003 : Séparation `MEL-SELF` & Splits Cliniques Propres (`commercial_osi_v2`)](docs/ADR_003_CLINICAL_SPLITS_AND_MELSELF_SEPARATION.md)** — Autopsie smartphone vs histopathologie, `--stress-test-sites` et évaluation Phase 1 CPU `--high-mem`.
 - **[Runbook Google Colab (153k ISIC)](docs/COLAB_RUNBOOK.md)** — Procédure complète en 2 étapes (CPU puis GPU), Colab Secrets, reprise multi-VM et dépannage.
 - **[Référence CLI](docs/CLI_REFERENCE.md)** — Toutes les commandes `dermatofusion` et leurs options.
 - **[Politique de Sécurité](SECURITY.md)** — Règles RUO, hygiène des secrets/clés et confinement des données.

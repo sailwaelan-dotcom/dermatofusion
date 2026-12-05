@@ -1,6 +1,7 @@
 """Unit tests for diagnosis_1-first taxonomy and hospital canonicalization."""
 
-from dermatofusion.data.hospitals import canonicalize_hospital
+from dermatofusion.data.hospitals import canonicalize_hospital, recanonicalize_records
+from dermatofusion.data.isic_client import ISICRecord
 from dermatofusion.data.taxonomy import DiagnosisClass, map_isic_taxonomy
 
 
@@ -121,9 +122,14 @@ def test_hospital_multi_collection_promotion_and_precedence() -> None:
 
     # Other single-site collections & attributions
     assert canonicalize_hospital("Anonymous", source_collection_ids=[215]).cluster == "sydney_rpa"
-    assert canonicalize_hospital("MEL-SELF Trial", source_collection_ids=[485]).cluster == (
-        "sydney_rpa"
+    ms_info = canonicalize_hospital("MEL-SELF Trial", source_collection_ids=[485])
+    assert ms_info.cluster == "mel_self_mobile"
+    assert ms_info.train_only_warning == "patient_mobile_teledermoscopy_no_malignant_biopsy"
+    ms_url_info = canonicalize_hospital(
+        "MEL-SELF Trial, https://www.sydney.edu.au/medicine-health/our-research/research-centres/melself-project.html"
     )
+    assert ms_url_info.cluster == "mel_self_mobile"
+    assert ms_url_info.is_commercial_external_site is False
     assert canonicalize_hospital("Anonymous", source_collection_ids=[176, 251]).cluster == "hiba"
     assert canonicalize_hospital("Anonymous", source_collection_ids=[410]).cluster == (
         "ids_bald_acral"
@@ -133,3 +139,24 @@ def test_hospital_multi_collection_promotion_and_precedence() -> None:
     assert canonicalize_hospital("University Hospital Basel").cluster == (
         "other_university_hospital_basel"
     )
+
+
+def test_recanonicalize_records() -> None:
+    recs = [
+        ISICRecord(
+            isic_id="ISIC_MS_1",
+            attribution="MEL-SELF Trial, https://www.sydney.edu.au/melself",
+            hospital_cluster="sydney_rpa",
+            source_collection_ids=[485],
+        ),
+        ISICRecord(
+            isic_id="ISIC_RPA_1",
+            attribution="Sydney Melanoma Diagnostic Center at Royal Prince Alfred Hospital",
+            hospital_cluster="sydney_rpa",
+            source_collection_ids=[215],
+        ),
+    ]
+    updated, transitions = recanonicalize_records(recs)
+    assert transitions == {"sydney_rpa->mel_self_mobile": 1}
+    assert updated[0].hospital_cluster == "mel_self_mobile"
+    assert updated[1].hospital_cluster == "sydney_rpa"
