@@ -26,6 +26,18 @@
 
 ---
 
+## Local RUO Workbench UI Showcase (3 System 1 Triage Verdicts)
+
+> **Public-Domain & GDPR Notice**: The 3 screenshots below showcase real dual-branch inference (`ConvNeXtV2` ONNX + `DINOv2` + OOD/CBR) using **3 publicly accessible, de-identified `CC-0` (Public Domain) examples** from the ISIC Archive (`ISIC_0000409`, `ISIC_0000410`, `ISIC_0000393`, `Attribution: Anonymous`). No private patient data or clinical datasets are stored in this repository, and nothing breaches GDPR outside these 3 public illustrative examples.
+
+| Verdict | Public `CC-0` Example | Screenshot |
+|---|---|---|
+| **Green (`GREEN_LOW_RISK`)** | `ISIC_0000409` (`CC-0`, `nevus`, fused prob `0.030`, `0` alerts) | ![DermaFusion Green Low Risk](docs/assets/ui_green_cc0.png) |
+| **Suspect (`AMBER_UNCERTAIN_TELEEXPERTISE`)** | `ISIC_0000410` (`CC-0`, `melanoma`, `PREFLIGHT_FAILED` blocks silent green) | ![DermaFusion Amber Suspect](docs/assets/ui_amber_cc0.png) |
+| **Red (`RED_PRIORITY_DERMATOLOGY`)** | `ISIC_0000393` (`CC-0`, `melanoma`, fused prob `0.639`, `HIGH_ENSEMBLE_DISAGREEMENT`) | ![DermaFusion Red Priority](docs/assets/ui_red_cc0.png) |
+
+---
+
 ## Architecture Overview
 
 DermaFusion couples **2+ complementary vision branches** with a deterministic **System 1 atomic decision resolver** ([resolver.py](src/dermatofusion/decision/resolver.py)), protected by strict Dual-Track provenance isolation and Policy-as-Code CI gates:

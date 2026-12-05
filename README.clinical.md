@@ -21,6 +21,16 @@ DermaFusion est un **outil de recherche en aide au triage dermoscopique**. Son p
 - **Comparaison longitudinale (`T0` vs `T1`)** : compare chaque nouvelle visite à la visite précédente **et** à la visite initiale (`T0`) pour éviter qu'une évolution lente passe inaperçue (croissance en millimètres, augmentation du score de risque, ou dérive visuelle d'aspect).
 - **Cas similaires explicables (`CBR`)** : affiche les 5 lésions de référence les plus proches visuellement (avec diagnostic histologique connu et hôpital d'origine) pour aider à contextualiser la décision.
 
+### Exemples visuels des 3 zones (images publiques `CC-0`)
+
+> **Mention Domaine Public & RGPD** : Ces 3 captures utilisent exclusivement **3 exemples publics anonymisés sous licence `CC-0` (Domaine Public)** issus de l'archive ouverte ISIC (`ISIC_0000409`, `ISIC_0000410`, `ISIC_0000393`, `Attribution: Anonymous`). Aucune donnée patient privée n'est hébergée dans le dépôt et rien n'enfreint le RGPD hors ces 3 exemples publics d'illustration.
+
+| Verdict | Exemple Public `CC-0` | Capture |
+|---|---|---|
+| **Vert (`GREEN_LOW_RISK`)** | `ISIC_0000409` (`CC-0`, `nevus`, `0` alerte) | ![Vert](docs/assets/ui_green_cc0.png) |
+| **Suspect (`AMBER_UNCERTAIN_TELEEXPERTISE`)** | `ISIC_0000410` (`CC-0`, `melanoma`, `PREFLIGHT_FAILED`) | ![Suspect](docs/assets/ui_amber_cc0.png) |
+| **Rouge (`RED_PRIORITY_DERMATOLOGY`)** | `ISIC_0000393` (`CC-0`, `melanoma`, `HIGH_ENSEMBLE_DISAGREEMENT`) | ![Rouge](docs/assets/ui_red_cc0.png) |
+
 ### Limite clinique honnête
 Nos tests montrent que même les meilleurs modèles mono-image atteignent leurs limites sur les **mélanomes *in situ* millimétriques** (ex. `1–4 mm` excisés à l'hôpital RPA de Sydney face à des nævus atypiques). Sur une photo unique isolée, l'IA ne remplace ni l'examen clinique complet, ni l'historique patient, ni la biopsie.
 
@@ -44,7 +54,7 @@ DermaFusion a été audité sur **152 944 images réelles issues de 5 hôpitaux 
 
 | Exigence | État actuel dans DermaFusion | Preuve vérifiable |
 |---|---|---|
-| **Zéro donnée patient dans le code** | **Conforme** — aucune image patient, base SQLite ou table clinique n'est stockée dans le dépôt Git. | [verify_public_hygiene.py](scripts/verify_public_hygiene.py) |
+| **Zéro donnée patient privée dans le code** | **Conforme** — aucune donnée clinique privée ni dataset brut n'est stocké dans Git ; seules 3 captures de doc utilisent des vignettes publiques anonymisées `CC-0` (Domaine Public ISIC). | [verify_public_hygiene.py](scripts/verify_public_hygiene.py), [SECURITY.md](SECURITY.md) |
 | **Traitement 100 % local (Offline-First)** | **Conforme** — l'application locale tourne sur `127.0.0.1` sans appel cloud, sans télémétrie et sans CDN externe. | [server.py](src/dermatofusion/app/server.py), [index.html](src/dermatofusion/app/static/index.html) |
 | **Sécurité applicative web** | **Durcie** — en-têtes `CSP` / `X-Frame-Options: DENY` / `nosniff`, protection anti-XSS, anti-path-traversal, upload plafonné en flux à 25 Mo, SQL paramétré. | [server.py](src/dermatofusion/app/server.py) |
 | **Traçabilité & Intégrité** | **Active** — hachage SHA-256 des images/modèles et signature cryptographique Ed25519 des bundles de release. | [manifest.py](src/dermatofusion/bundles/manifest.py) |

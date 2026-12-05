@@ -26,6 +26,18 @@
 
 ---
 
+## Aperçu de l'Interface Locale RUO (3 Verdicts System 1)
+
+> **Notice Accès Public `CC-0` & RGPD** : Les 3 captures ci-dessous illustrent l'inférence bi-branche réelle (`ConvNeXtV2` ONNX + `DINOv2` + OOD/CBR) à l'aide de **3 images publiques anonymisées sous licence `CC-0` (Domaine Public)** issues de l'archive ISIC (`ISIC_0000409`, `ISIC_0000410`, `ISIC_0000393`, `Attribution: Anonymous`). Aucune donnée patient privée ni aucun dataset brut n'est stocké dans ce dépôt, et rien n'enfreint le RGPD hors ces 3 exemples publics d'illustration.
+
+| Verdict | Exemple Public `CC-0` | Capture |
+|---|---|---|
+| **Vert (`GREEN_LOW_RISK`)** | `ISIC_0000409` (`CC-0`, `nevus`, prob. fusionnée `0.030`, `0` alerte) | ![DermaFusion Vert](docs/assets/ui_green_cc0.png) |
+| **Suspect (`AMBER_UNCERTAIN_TELEEXPERTISE`)** | `ISIC_0000410` (`CC-0`, `melanoma`, `PREFLIGHT_FAILED` bloque le feu vert) | ![DermaFusion Suspect](docs/assets/ui_amber_cc0.png) |
+| **Rouge (`RED_PRIORITY_DERMATOLOGY`)** | `ISIC_0000393` (`CC-0`, `melanoma`, prob. fusionnée `0.639`, `HIGH_ENSEMBLE_DISAGREEMENT`) | ![DermaFusion Rouge](docs/assets/ui_red_cc0.png) |
+
+---
+
 ## Architecture Générale
 
 DermaFusion couple **2+ branches de vision complémentaires** à un arbitre déterministe **System 1** ([resolver.py](src/dermatofusion/decision/resolver.py)), protégé par une isolation Dual-Track stricte et des Policy Gates CI :
