@@ -27,6 +27,11 @@ _FORBIDDEN_EXTENSIONS = (
     ".safetensors",
     ".onnx",
     ".gguf",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".db",
 )
 _FORBIDDEN_CREDENTIAL_FILENAMES = ("client_secret", "service_account")
 
@@ -44,10 +49,19 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "Hardcoded Bearer/Basic token",
         re.compile(r"Authorization:\s*(?:Bearer|Basic)\s+[A-Za-z0-9+/=_-]{16,}", re.I),
     ),
+    (
+        "Google Drive file URL",
+        re.compile(r"drive\.google\.com/file/d/[A-Za-z0-9_-]{20,}"),
+    ),
+    (
+        "Hardcoded gdrive download ID",
+        re.compile(r"gdrive\s+readonly\s+download\s+[A-Za-z0-9_-]{20,}"),
+    ),
 )
 
 _LOCAL_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Windows user path", re.compile(r"[A-Za-z]:\\Users\\")),
+    ("Escaped Windows user path", re.compile(r"[A-Za-z]:\\\\Users\\\\")),
     ("macOS user path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
 )
 
@@ -138,7 +152,7 @@ def verify_public_hygiene(root: Path = Path(".")) -> list[str]:
     for req in ("LICENSE", "SECURITY.md", "README.md"):
         if not (root / req).is_file():
             errors.append(f"Missing required public-repo file: {req}")
-    for ruo_file in ("README.md", "SECURITY.md"):
+    for ruo_file in ("README.md", "README.fr.md", "README.clinical.md", "SECURITY.md"):
         fp = root / ruo_file
         if fp.is_file() and "Research Use Only" not in fp.read_text(encoding="utf-8"):
             errors.append(f"Missing 'Research Use Only' notice in {ruo_file}")

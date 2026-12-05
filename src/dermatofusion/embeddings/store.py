@@ -158,7 +158,7 @@ def verify_embedding_store(store_dir: Path) -> bool:
     if sha256_file(idx_path) != manifest.index_sha256:
         return False
 
-    arr = np.load(emb_path, mmap_mode="r")
+    arr = np.load(emb_path, mmap_mode="r", allow_pickle=False)
     if arr.ndim != 2 or arr.shape != (manifest.num_samples, manifest.embedding_dim):
         return False
     records = read_embedding_index_parquet(idx_path)
@@ -192,7 +192,7 @@ def load_embedding_store(
     records = read_embedding_index_parquet(store_dir / manifest.index_file)
     emb_path = store_dir / manifest.embeddings_file
     use_mmap = mmap and track is None and allowed_isic_ids is None and not unnormalize
-    emb = np.load(emb_path, mmap_mode="r" if use_mmap else None)
+    emb = np.load(emb_path, mmap_mode="r" if use_mmap else None, allow_pickle=False)
 
     keep_indices: list[int] | None = None
     if (track is not None and enforce_data_tiers) or allowed_isic_ids is not None:
@@ -267,7 +267,7 @@ def load_aligned_embeddings(
                 present[out_idx] = True
         return out, present
 
-    arr = np.asarray(np.load(path_or_dir), dtype=np.float32)
+    arr = np.asarray(np.load(path_or_dir, allow_pickle=False), dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D embedding array in {path_or_dir}, got shape {arr.shape}.")
     if len(arr) != n:

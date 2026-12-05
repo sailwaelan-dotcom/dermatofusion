@@ -173,8 +173,13 @@ def verify_signed_bundle(
         strict=True,
     )
 
+    bundle_root = bundle_dir.resolve()
     for entry in manifest.files:
-        fpath = bundle_dir / entry.relative_path
+        fpath = (bundle_root / entry.relative_path).resolve()
+        if not fpath.is_relative_to(bundle_root):
+            raise ValueError(
+                f"Path traversal detected in bundle manifest: {entry.relative_path}"
+            )
         if not fpath.exists():
             raise FileNotFoundError(f"Missing bundle artifact: {entry.relative_path}")
         if _sha256_file(fpath) != entry.sha256:

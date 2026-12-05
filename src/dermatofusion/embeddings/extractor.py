@@ -424,7 +424,7 @@ def extract_embeddings_from_shards(
             emb_p, meta_p, _ = _cache_files(cache_dir, stem)
             shard_recs = read_embedding_index_parquet(meta_p)
             if meta.num_samples > 0:
-                shard_emb = np.load(emb_p)
+                shard_emb = np.load(emb_p, allow_pickle=False)
                 mm[offset : offset + meta.num_samples] = shard_emb
                 for rec in shard_recs:
                     all_records.append(rec.model_copy(update={"row_index": offset + rec.row_index}))

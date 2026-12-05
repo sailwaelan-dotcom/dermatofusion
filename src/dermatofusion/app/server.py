@@ -2,22 +2,37 @@
 
 from __future__ import annotations
 
+import io
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from dermatofusion.inference import RUO_DISCLAIMER, InferenceEngine
-from dermatofusion.longitudinal import evaluate_longitudinal_change, validate_identifier
+from dermatofusion.longitudinal import (
+    LesionHistoryStore,
+    evaluate_longitudinal_change,
+    validate_identifier,
+)
 
 _ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 65536
 _STATIC_INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
 
 
 def _safe_image_suffix(filename: str | None) -> str:
@@ -63,6 +78,24 @@ def create_app(
         description=RUO_DISCLAIMER,
     )
 
+    @app.middleware("http")
+    async def add_security_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = _CSP_POLICY
+        return response
+
+    def _require_store() -> LesionHistoryStore:
+        if engine.history_store is None:
+            raise HTTPException(status_code=500, detail="History store unavailable")
+        return engine.history_store
+
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         if not _STATIC_INDEX_PATH.exists():
@@ -88,7 +121,6 @@ def create_app(
                 engine.precomputed_bank is not None
                 and engine.precomputed_bank.has_predictions
             ),
-            "runtime_dir": str(runtime_root),
         }
 
     @app.post("/api/analyze")
@@ -108,11 +140,23 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        payload = await image.read()
+        buf = bytearray()
+        while chunk := await image.read(_UPLOAD_CHUNK_BYTES):
+            buf.extend(chunk)
+            if len(buf) > _MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded image exceeds 25 MB limit")
+        payload = bytes(buf)
         if not payload:
             raise HTTPException(status_code=400, detail="Uploaded image is empty")
-        if len(payload) > _MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Uploaded image exceeds 25 MB limit")
+
+        try:
+            with Image.open(io.BytesIO(payload)) as check_im:
+                check_im.verify()
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or unsupported image file",
+            ) from exc
 
         suffix = _safe_image_suffix(image.filename)
         dest_path = images_dir / f"{pid}_{lid}_{uuid.uuid4().hex[:12]}{suffix}"
@@ -133,25 +177,25 @@ def create_app(
             )
         except Exception as exc:
             dest_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail=f"Inference failed: {exc}") from exc
+            raise HTTPException(status_code=400, detail="Image analysis failed") from exc
 
         return report.to_dict()
 
     @app.get("/api/lesions")
     def list_lesions() -> dict[str, Any]:
-        assert engine.history_store is not None
-        return {"lesions": engine.history_store.list_lesions()}
+        store = _require_store()
+        return {"lesions": store.list_lesions()}
 
     @app.get("/api/lesions/{patient_id}/{lesion_id}")
     def get_lesion_timeline(patient_id: str, lesion_id: str) -> dict[str, Any]:
-        assert engine.history_store is not None
+        store = _require_store()
         try:
             pid = validate_identifier(patient_id, "patient_id")
             lid = validate_identifier(lesion_id, "lesion_id")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        timeline = engine.history_store.get_lesion_timeline(pid, lid)
+        timeline = store.get_lesion_timeline(pid, lid)
         if not timeline:
             raise HTTPException(status_code=404, detail="Lesion timeline not found")
         return {
@@ -162,13 +206,13 @@ def create_app(
 
     @app.get("/api/visits/{visit_id}/image")
     def get_visit_image(visit_id: str) -> FileResponse:
-        assert engine.history_store is not None
+        store = _require_store()
         try:
             vid = validate_identifier(visit_id, "visit_id")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        rec = engine.history_store.get_visit(vid)
+        rec = store.get_visit(vid)
         if rec is None:
             raise HTTPException(status_code=404, detail="Visit not found")
 
@@ -179,17 +223,17 @@ def create_app(
 
     @app.get("/api/visits/{visit_id}/export.md", response_class=PlainTextResponse)
     def export_visit_markdown(visit_id: str) -> PlainTextResponse:
-        assert engine.history_store is not None
+        store = _require_store()
         try:
             vid = validate_identifier(visit_id, "visit_id")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        rec = engine.history_store.get_visit(vid)
+        rec = store.get_visit(vid)
         if rec is None:
             raise HTTPException(status_code=404, detail="Visit not found")
 
-        timeline = engine.history_store.get_lesion_timeline(rec.patient_id, rec.lesion_id)
+        timeline = store.get_lesion_timeline(rec.patient_id, rec.lesion_id)
         prior_visits = [
             item for item in timeline if item.visit_index < rec.visit_index
         ]

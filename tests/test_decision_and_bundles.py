@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from dermatofusion.bundles.manifest import (
+    BundleFileEntry,
     SignedBundleManifest,
     create_signed_bundle,
     generate_ed25519_keypair,
@@ -124,3 +125,40 @@ def test_signed_bundle_sign_verify_tamper_and_provenance(tmp_path: Path) -> None
     tainted = manifest.model_copy(update={"cbr_license_tiers": [DataLicenseTier.NC_RESEARCH]})
     with pytest.raises(ProvenanceViolationError):
         create_signed_bundle(tmp_path / "bad_bundle", tainted, track_comm, priv)
+
+
+def test_signed_bundle_rejects_path_traversal(tmp_path: Path) -> None:
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv, pub = generate_ed25519_keypair()
+    track_comm = load_track_config(Path("configs/tracks/commercial_plus.yaml"))
+    bundle_dir = tmp_path / "trav_bundle"
+    bundle_dir.mkdir()
+    (tmp_path / "outside.txt").write_bytes(b"secret")
+
+    trav_manifest = SignedBundleManifest(
+        bundle_id="df-trav-001",
+        track_id=TrackId.COMMERCIAL_PLUS,
+        data_license_tiers=[DataLicenseTier.OSI_PERMISSIVE],
+        policy_gate_verdict="PASS",
+        calibration_temperature=1.15,
+        files=[
+            BundleFileEntry(
+                relative_path="../outside.txt",
+                sha256="0" * 64,
+                size_bytes=6,
+            )
+        ],
+    )
+    payload = trav_manifest.model_dump_json().encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(payload)
+    priv_key = serialization.load_pem_private_key(priv, password=None)
+    assert isinstance(priv_key, Ed25519PrivateKey)
+    (bundle_dir / "bundle_manifest.sig").write_bytes(
+        base64.b64encode(priv_key.sign(payload))
+    )
+    with pytest.raises(ValueError, match="Path traversal detected"):
+        verify_signed_bundle(bundle_dir, track_comm, pub)

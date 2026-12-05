@@ -90,7 +90,7 @@ class PrecomputedDINOv2Bank:
             raise FileNotFoundError(
                 f"Expected embeddings.npy and index.parquet in {emb_root}"
             )
-        self._embeddings = np.load(npy_path, mmap_mode="r")
+        self._embeddings = np.load(npy_path, mmap_mode="r", allow_pickle=False)
         idx_table = pq.read_table(idx_path, columns=["isic_id", "row_index"])
         isic_col = idx_table.column("isic_id").to_pylist()
         row_col = idx_table.column("row_index").to_pylist()

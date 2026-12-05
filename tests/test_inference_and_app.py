@@ -413,3 +413,29 @@ def test_precomputed_dinov2_bank_dual_branch_and_unknown_fallback(tmp_path: Path
     rep_unknown = engine.analyze_image(unknown_img, save_visit=False)
     assert rep_unknown.branch_offline is True
     assert rep_unknown.decision.triage_zone != TriageZone.GREEN_LOW_RISK
+
+
+def test_app_security_hardening_headers_upload_and_xss(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "sec_runtime"
+    app = create_app(runtime_dir=runtime_dir)
+    client = TestClient(app)
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert home.headers["X-Content-Type-Options"] == "nosniff"
+    assert home.headers["X-Frame-Options"] == "DENY"
+    assert "default-src 'self'" in home.headers["Content-Security-Policy"]
+    assert "function escapeHtml(" in home.text
+
+    health = client.get("/api/health").json()
+    assert "runtime_dir" not in health
+
+    # Corrupt non-image upload rejected in memory before saving to disk
+    bad_upload = client.post(
+        "/api/analyze",
+        files={"image": ("fake.png", b"not-an-image-payload", "image/png")},
+        data={"patient_id": "PAT_SEC", "lesion_id": "LES_SEC"},
+    )
+    assert bad_upload.status_code == 400
+    assert bad_upload.json()["detail"] == "Invalid or unsupported image file"
+    assert list((runtime_dir / "images").iterdir()) == []

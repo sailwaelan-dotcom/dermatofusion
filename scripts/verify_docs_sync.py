@@ -86,7 +86,16 @@ def verify_docs_sync(root: Path = Path(".")) -> list[str]:
             errors.append(f"Colab notebook '{nb.name}' missing from docs/COLAB_RUNBOOK.md")
 
     # 6. Every relative Markdown link in core docs must resolve to an existing file
-    md_files = [readme_path, security_path, agents_path, *sorted((root / "docs").glob("*.md"))]
+    extra_readmes = [
+        p for p in (root / "README.fr.md", root / "README.clinical.md") if p.is_file()
+    ]
+    md_files = [
+        readme_path,
+        *extra_readmes,
+        security_path,
+        agents_path,
+        *sorted((root / "docs").glob("*.md")),
+    ]
     for md in md_files:
         text = md.read_text(encoding="utf-8")
         for m in _LINK_RE.finditer(text):

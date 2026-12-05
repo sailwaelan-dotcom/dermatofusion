@@ -335,6 +335,16 @@
   <script>
     let lastReport = null;
 
+    function escapeHtml(val) {
+      return String(val ?? '').replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      }[c]));
+    }
+
     function updateDriftGauge(drift) {
       const marker = document.getElementById('driftMarker');
       if (drift === null || drift === undefined || Number.isNaN(drift)) {
@@ -368,8 +378,8 @@
       for (const item of data.lesions) {
         const div = document.createElement('div');
         div.className = 'lesion-item';
-        div.innerHTML = `<strong>${item.patient_id} / ${item.lesion_id}</strong><br/>` +
-          `<span class="muted">Visites: ${item.visit_count} | Dernière T${item.latest_visit_index} | Prob: ${item.latest_calibrated_prob.toFixed(3)}</span>`;
+        div.innerHTML = `<strong>${escapeHtml(item.patient_id)} / ${escapeHtml(item.lesion_id)}</strong><br/>` +
+          `<span class="muted">Visites: ${Number(item.visit_count)} | Dernière T${Number(item.latest_visit_index)} | Prob: ${Number(item.latest_calibrated_prob).toFixed(3)}</span>`;
         div.onclick = () => {
           document.getElementById('patientId').value = item.patient_id;
           document.getElementById('lesionId').value = item.lesion_id;
@@ -395,8 +405,8 @@
       const poly = points.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
       const dots = points.map(p =>
         `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="5" fill="#38bdf8">` +
-        `<title>T${p.v.visit_index}: prob=${p.v.calibrated_malignancy_prob.toFixed(3)} (${p.v.triage_zone})</title></circle>` +
-        `<text x="${p.x.toFixed(1)}" y="${(h - 6).toFixed(1)}" fill="#94a3b8" font-size="11" text-anchor="middle">T${p.v.visit_index}</text>`
+        `<title>T${Number(p.v.visit_index)}: prob=${Number(p.v.calibrated_malignancy_prob).toFixed(3)} (${escapeHtml(p.v.triage_zone)})</title></circle>` +
+        `<text x="${p.x.toFixed(1)}" y="${(h - 6).toFixed(1)}" fill="#94a3b8" font-size="11" text-anchor="middle">T${Number(p.v.visit_index)}</text>`
       ).join('');
       container.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%; max-width:680px; background:#020617; border-radius:8px; border:1px solid #334155;">` +
         `<line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="#334155" stroke-dasharray="4"/>` +
@@ -426,7 +436,7 @@
       document.getElementById('preflightVal').textContent = latest.preflight_passed ? 'PASS' : 'FAIL';
 
       const flagsEl = document.getElementById('flagsContainer');
-      flagsEl.innerHTML = (latest.escalation_flags || []).map(f => `<span class="flag-pill">${f}</span>`).join('');
+      flagsEl.innerHTML = (latest.escalation_flags || []).map(f => `<span class="flag-pill">${escapeHtml(f)}</span>`).join('');
 
       const priorImg = document.getElementById('priorImg');
       const curImg = document.getElementById('currentImg');
@@ -461,7 +471,7 @@
         ? '<span class="flag-pill">MONO-BRANCHE (BRANCH_OFFLINE)</span>'
         : '<span class="flag-pill" style="border-color:#10b981;color:#6ee7b7;">MODE BI-BRANCHE (ConvNeXtV2 + DINOv2)</span>';
       const allFlags = [...(dec.escalation_flags || []), ...(report.longitudinal.flags || [])];
-      flagsEl.innerHTML = modePill + allFlags.map(f => `<span class="flag-pill">${f}</span>`).join('');
+      flagsEl.innerHTML = modePill + allFlags.map(f => `<span class="flag-pill">${escapeHtml(f)}</span>`).join('');
 
       document.getElementById('calProbVal').textContent = dec.calibrated_risk_score.toFixed(3);
       document.getElementById('secondProbVal').textContent =
@@ -503,8 +513,8 @@
       if (report.cbr_neighbors && report.cbr_neighbors.length > 0) {
         const rows = report.cbr_neighbors.map(n => {
           const lbl = n.binary_malignant === true ? 'Malin' : (n.binary_malignant === false ? 'Bénin' : 'Inconnu');
-          return `<tr><td>#${n.rank}</td><td>${n.isic_id}</td><td>${n.cosine_similarity.toFixed(3)}</td>` +
-            `<td>${lbl}</td><td>${n.fine_class}</td><td>${n.hospital_cluster}</td></tr>`;
+          return `<tr><td>#${Number(n.rank)}</td><td>${escapeHtml(n.isic_id)}</td><td>${Number(n.cosine_similarity).toFixed(3)}</td>` +
+            `<td>${lbl}</td><td>${escapeHtml(n.fine_class)}</td><td>${escapeHtml(n.hospital_cluster)}</td></tr>`;
         }).join('');
         cbrEl.innerHTML = `<table><thead><tr><th>Rang</th><th>ISIC ID</th><th>Sim.</th><th>Verdict</th><th>Classe</th><th>Hôpital</th></tr></thead><tbody>${rows}</tbody></table>`;
       } else {
