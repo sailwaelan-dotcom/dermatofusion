@@ -3,6 +3,13 @@
 > **Statut** : Terminé sur Colab CPU `--high-mem` (`8` vCPU, `51` Go RAM, `0` GPU CU, `0,89 CU` consommées, solde `958,64 CU`).  
 > **Surface immuable v1** : **intacte (`8/8` vérifiée)** — `splits/splits_commercial_osi/split_manifest.json` et `experiments/ledger.jsonl` (`1/3` promotion externe restante) inchangés.  
 > **Verdict global** : **`BLOCK_DEPLOY`** sur tous les candidats testés, mais réponse scientifique définitive apportée sur le plafond `sydney_rpa` (`n = 187` en commercial, `n = 2 623` en `research_sota` 100 % clinique).
+>
+> **TL;DR (5 lignes)** :
+> - **Question** : Passer de `94k` à `153k` images avec des VLMs spécialisés (`DermLIP`, `MedSigLIP-448`) résout-il le blocage clinique sur `sydney_rpa` ?
+> - **Réponse** : Non — la performance progresse nettement sur 4 hôpitaux sur 5 (`0,89–0,99`), mais `sydney_rpa` plafonne à `0,69–0,72` AUROC.
+> - **Chiffre clé** : `DermLIP` `0,8950` macro AUROC (`HB = 0,8458`) ; `MedSigLIP-448` `0,8815` (`>= 98,2 %` sensibilité sur 5/5 hôpitaux, `2,9 %` Green Spec sur `sydney_rpa`).
+> - **Limite** : Tests de DeLong non significatifs entre plusieurs probes sur `hiba`/`sydney_rpa`, et audit Fitzpatrick `IV–VI` sous-alimenté (`n_malignant = 3` en holdout).
+> - **Verdict** : **`BLOCK_DEPLOY`** — preuve empirique du plafond mono-image.
 
 ---
 
@@ -67,3 +74,29 @@ Deux questions précises étaient posées :
 
 ### Verdict Scientifique Final (Étape 2)
 Même en passant de `94k` à `153k` images (`research_sota_v2`) et en utilisant un VLM spécialisé dermatologie (`DermLIP`) ou médical (`MedSigLIP-448`), **le site clinique `sydney_rpa` plafonne à `0,69–0,72` AUROC (`Hard-Biopsy 0,65–0,69`)**. Cela démontre empiriquement que la barrière restante n'est **pas** un problème de licence (`commercial_osi` vs `research_sota`), mais une **limite physique intrinsèque de la dermoscopie mono-image** sur des mélanomes *in situ* millimétriques excisés face à des nævus atypiques sans suivi temporel (`T0` vs `T+3 mois`).
+
+---
+
+## 5. Audits Statistiques Complémentaires (IC 95 %, DeLong Inter-Modèles, Fitzpatrick & Exposition Holdout)
+
+### 5.1 Intervalles de Confiance Bootstrap 95 % & Tests de DeLong Inter-Modèles
+- **IC 95 % (`sydney_rpa`)** :
+  - `commercial_osi_v2` (`n = 187`) : `DINOv2` `0,6461 [0,5587–0,7327]`, `EVA-02` `0,6655 [0,5856–0,7433]`, `MedSigLIP-448` `0,6085 [0,5221–0,6914]`.
+  - `research_sota_v2` (`n = 2 623`) : `DermLIP` `0,6923 [0,6570–0,7266]`, `MedSigLIP-448` `0,7164 [0,6861–0,7468]`.
+- **Tests de DeLong appariés entre modèles (`delong_roc_test`)** :
+  - Sur `hiba` (`n = 1 234`), l'écart entre `DINOv2` (`0,9405`) et `EVA-02` (`0,9365`) n'est **pas significatif** (`p = 0,3216`), pas plus que `MedSigLIP` vs `DINOv3` (`p = 0,5191`) ou `MedSigLIP` vs `DINOv2` (`p = 0,1257`).
+  - Sur `sydney_rpa` (`v1`), l'écart entre `DINOv2` (`0,6495`) et `EVA-02` (`0,6397`) n'est **pas significatif** (`p = 0,5433`), ni `MedSigLIP` vs `DINOv3` (`p = 0,1202`), ni `DINOv2` vs `DINOv3` (`p = 0,1522`). Seul `ConvNeXtV2-Base` surpasse significativement `DINOv2`/`EVA-02` (`p < 1e-4`), tout en restant insuffisant en clinique (`0,7166`).
+
+### 5.2 Audit d'Équité par Phototype Fitzpatrick (`I–III` vs `IV–VI`)
+Sur `9 255` images labellisées dans `data/registry_v2.parquet` (`6,05 %` de la base), la jointure sur les prédictions holdout externes (`mskcc + hiba + sydney_rpa`) révèle un **déséquilibre critique de puissance statistique** :
+
+| Modèle (Holdouts externes) | `I–III` ($n$ / malins) | AUROC `I–III` [IC 95 %] | `IV–VI` ($n$ / malins) | AUROC `IV–VI` [IC 95 %] | Constat |
+|---|---:|---:|---:|---:|---|
+| `ConvNeXtV2-Base` (`v1`) | `5 413` / `643` | `0,8846 [0,8697–0,8982]` | `1 836` / **`3`** | `0,8283 [0,6956–0,9913]` | Sous-puissance sévère (`3` malins) |
+| `MedSigLIP-448` (`commercial_plus`) | `5 413` / `643` | `0,8638 [0,8481–0,8774]` | `1 836` / **`3`** | `0,9393 [0,8832–0,9747]` | IC trompeur (`3` malins seulement) |
+
+> **Conclusion équité** : avec seulement **`3` lésions malignes en phototypes `IV–VI`** sur les sites holdout externes, **aucune garantie d'équité clinique sur peaux foncées ne peut être revendiquée** sur ISIC seul.
+
+### 5.3 Compteur d'Exposition des Sites Holdout (Risque d'Overfitting Adaptatif)
+- **Sites v1 (`commercial_osi`, ledger `experiments/ledger.jsonl`)** : `mskcc`, `hiba` et `sydney_rpa` ont été évalués `4` fois (Phase 2 v1, Promo `1/3`, Promo `2/3`, Option A `v2` A100 ; `1/3` promotion officielle restante).
+- **Sites v2 (`commercial_osi_v2`, `commercial_plus_v2`, `research_sota_v2`)** : `mskcc` et `hiba` ont été évalués `5` fois en probes Phase 1 (`p1_v2_*`, `cp_v2_*`, `rs_v2_*`) et `sydney_rpa` `5` fois (sans tuning d'hyperparamètres sur test, mais avec un risque d'adaptation séquentielle documenté ici). Un futur jalon clinique devra être évalué **en un tir unique** sur une cohorte externe vierge hors ISIC (ex. `Derm7pt`).

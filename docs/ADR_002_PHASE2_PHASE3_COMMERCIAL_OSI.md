@@ -3,6 +3,13 @@
 > **Statut** : Clôturé en Palier 1 CPU (`commercial_osi`, `external_promotions_used = 2/3`, **`1/3` préservée** pour un futur Palier 2 GPU).  
 > **Portée** : Traçabilité intégrale et sans complaisance des runs Phase 2 GPU (`5d95e4b`, `f8468df`), des campagnes Palier 1 CPU #1 (`f8f164c`), #2 (`c7ba8a8`), #3 (`e2902db`), et des Promotions Externes `1/3` (`97390ac`) et `2/3` (`58c5000`).  
 > **Verdict final** : **`BLOCK_DEPLOY`** (`PROMOTED_BLOCK`) sur les 2 promotions externes. Les corrections de calibration sans fuite réparent l'ECE (`0,13–0,21 → 0,003–0,015`) et l'audit *hard-biopsy* en Promo 1 (`0,8017`), mais ne suffisent pas à franchir simultanément `hard_biopsy >= 0,80` et `sensitivity >= 0,95` sur `holdout_sydney_rpa` avec des probes linéaires gelés + `ConvNeXtV2-Base (2 epochs, 384 px)`.
+>
+> **TL;DR (5 lignes)** :
+> - **Question** : L'assemblage `ConvNeXtV2-Base + DINOv2 + EVA-02` et la calibration LOHO permettent-ils de passer les 12/12 gates sur `commercial_osi` ?
+> - **Réponse** : Non — l'ECE chute à `0,003–0,015`, mais le compromis sensibilité/spécificité casse sur `sydney_rpa`.
+> - **Chiffre clé** : Promo `2/3` atteint `0,8570` macro AUROC (`mskcc 0,9109`, `hiba 0,9463`), mais `sydney_rpa` reste à `83,3 %` de sensibilité (`HB = 0,7959 < 0,80`).
+> - **Limite** : Effet Simpson inversé dans `sydney_rpa` (mélange `MEL-SELF` smartphone et biopsies RPA) et fine-tuning `v2` sur A100 en régression (`0,8147`).
+> - **Verdict** : **`BLOCK_DEPLOY`** (`1/3` promotion externe préservée).
 
 ---
 

@@ -2,6 +2,13 @@
 
 > **Statut** : Accepté & appliqué en Phase 0 (`152 944` images dermoscopiques, `5,06 Gio` en 102 shards WebDataset).  
 > **Portée** : Intégrité des licences, attribution hospitalière, taxonomie clinique `diagnosis_1`-first, anti-percolation `pHash64`, quarantaine stricte et plancher tabulaire Jour-1.
+>
+> **TL;DR (5 lignes)** :
+> - **Question** : Comment construire un benchmark dermoscopique sans fuite de patients, de doublons visuels ni de mélange de licences sur 152 944 images ISIC ?
+> - **Réponse** : Déduplication à 4 niveaux avec verrou anti-percolation `pHash64`, quarantaine stricte des étiquettes ambiguës et isolation Dual-Track.
+> - **Chiffre clé** : `152 944` images nettoyées en `102` shards (`0` fuite inter-hôpitaux), plancher tabulaire `0,67–0,85` AUROC.
+> - **Limite** : Les métadonnées publiques restent hétérogènes selon les sites (phototype Fitzpatrick renseigné sur `6,05 %` seulement).
+> - **Verdict** : **Socle validé** pour toutes les campagnes Phase 1–3.
 
 ---
 

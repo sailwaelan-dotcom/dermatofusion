@@ -3,6 +3,13 @@
 > **Statut** : Implémenté, vérifié en tests unitaires et mesuré sur Colab CPU `--high-mem` (`0` GPU CU, `0,20 CU` CPU).  
 > **Surface immuable v1** : **intacte (`8/8` vérifiée)** — `splits/splits_commercial_osi/split_manifest.json` et `experiments/ledger.jsonl` (`1/3` promotion externe restante) n'ont pas été modifiés.  
 > **Verdict Phase 1 `commercial_osi_v2`** : **`BLOCK_DEPLOY`** (`DINOv2`, `EVA-02`, `DINOv2+EVA-02`) — la séparation répare la sensibilité sur les 3 hôpitaux (`>= 97,3 %` partout) et supprime le Paradoxe de Simpson smartphone/hôpital, mais confirme la limite physique mono-image sur `sydney_rpa_clinical` (`n = 187`, `0,6461–0,6655` AUROC, `green_specificity = 1,8–4,5 %`).
+>
+> **TL;DR (5 lignes)** :
+> - **Question** : L'échec de sensibilité sur `sydney_rpa` venait-il du mélange entre `3 008` photos smartphone patients (`MEL-SELF`) et `187` biopsies hospitalières RPA ?
+> - **Réponse** : Oui pour la sensibilité (`>= 97,3 %` partout une fois séparés), mais non pour la spécificité Green.
+> - **Chiffre clé** : Sur `sydney_rpa_clinical` (`n = 187`), `EVA-02` obtient `0,6655` AUROC (`100 %` sensibilité, mais `2,7 %` de spécificité Green).
+> - **Limite** : À haute sensibilité, >95 % des nævus bénins partent en télé-expertise ; aucun probe généraliste ne bat les métadonnées (`0,6702`).
+> - **Verdict** : **`BLOCK_DEPLOY`** — ouverture de l'audit trans-tracks `research_sota_v2` (ADR-004).
 
 ---
 

@@ -4,6 +4,13 @@
 - **Date** : 2026-12-05
 - **Scope** : `src/dermatofusion/inference/`, `src/dermatofusion/longitudinal/`, `src/dermatofusion/app/`, `src/dermatofusion/cli.py`
 
+> **TL;DR (5 lignes)** :
+> - **Question** : Comment passer du modèle mono-image bloqué à un démonstrateur produit local avec suivi longitudinal `T0 -> T1` et garde-fous stricts ?
+> - **Réponse** : Moteur local CPU (`ONNX` + Preflight + SQLite WAL + System 1) + app FastAPI offline-first, avec seuils de dérive calibrés sur `48 956` paires bénignes ISIC.
+> - **Chiffre clé** : `visual_drift` détecte un changement de lésion à **`0,9365` AUROC**, mais ne sépare les paires malignes vs bénignes qu'à **`0,6590` AUROC**.
+> - **Limite** : Aucune paire temporelle `bénin -> malin` datée dans ISIC ; le mode bi-branche local (`PrecomputedDINOv2Bank`) est un lookup de démo par ID ISIC.
+> - **Verdict** : **Architecture produit vérifiée** (`RESEARCH_PROTOTYPE_BLOCK_DEPLOY`).
+
 ---
 
 ## 1. Contexte & Motivation Métier
@@ -35,8 +42,10 @@ Sur `data/registry_v2.parquet` et `embeddings/dinov2_large_reg4/`, la distance c
 - `delta_risk_escalation_threshold = 0.10` : aligné avec le seuil immuable System 1 (`LONGITUDINAL_ESCALATION`).
 - `diameter_growth_amber_mm = 1.5`, `diameter_growth_red_mm = 3.0` (`CLINICAL_RED_FLAG`), `diameter_growth_rel_threshold = 0.20` (+20 % relatif).
 
-### Caveat Méthodologique (Zéro Complaisance)
-Les métadonnées publiques ISIC ne contiennent **pas d'horodatage d'acquisition** (`T0` vs `T1`) ni de paires chronologiques vérifiées documentant une transformation bénin $\to$ malin. Les seuils `0.18` et `0.35` constituent donc un **détecteur d'anomalie de stabilité bénigne**, et **non** un classifieur supervisé de progression tumorale.
+### Caveat Méthodologique & AUROC Réelle de `visual_drift` (Zéro Complaisance)
+Les métadonnées publiques ISIC ne contiennent **pas d'horodatage d'acquisition** (`T0` vs `T1`) ni de paires chronologiques vérifiées documentant une transformation bénin $\to$ malin. Sur les paires de même lésion extraites d'ISIC :
+- **Séparation malin (`n = 8 232`) vs bénin (`n = 41 674`) sur même lésion** : **`AUROC = 0,6590 [IC 95 % : 0,6504–0,6655]`**. Ce signal est modeste et ne constitue **pas** un classifieur autonome de progression tumorale.
+- **Détection de lésion différente (`n = 2 000` MSKCC) vs même lésion bénigne (`n = 41 674`)** : **`AUROC = 0,9365 [IC 95 % : 0,9327–0,9397]`**. Les seuils `0.18` et `0.35` forment donc un **détecteur d'anomalie de stabilité et de changement de lésion**, en attendant une validation prospective horodatée.
 
 ---
 
@@ -48,7 +57,8 @@ Les métadonnées publiques ISIC ne contiennent **pas d'horodatage d'acquisition
    - Auto-détection de la résolution d'entrée ONNX (`384x384` pour `convnextv2_base_hiba.onnx` au lieu d'un `224x224` codé en dur qui aurait provoqué un crash `onnxruntime`).
    - Garde-fou `DecisionPolicy(calibration_temperature=1.0)` évitant une double calibration par température sur des probabilités déjà calibrées (`T=1.719557`, `bias=-2.163619`).
    - En mode mono-branche locale, `branch_offline=True` est forcé : System 1 interdit tout verdict `GREEN_LOW_RISK`.
-   - En mode **bi-branche vérifiée** (`PrecomputedDINOv2Bank` via `--embeddings-dir` et `--second-branch-parquet`), les images ISIC identifiées par `ISIC_XXXX` associent le score live `ConvNeXtV2` ONNX au vecteur et au score `DINOv2` pré-calculés (`branch_offline=False`, fusion logit-mean, OOD + CBR Top-K) ; toute image inconnue rebascule automatiquement sur `branch_offline=True`.
+   - En mode **démo bi-branche pré-calculée** (`PrecomputedDINOv2Bank` via `--embeddings-dir` et `--second-branch-parquet`), les images ISIC identifiées par `ISIC_XXXX` associent le score live `ConvNeXtV2` ONNX au vecteur et au score `DINOv2` pré-calculés (`branch_offline=False`, fusion logit-mean, OOD + CBR Top-K) ; **il s'agit d'un lookup de démonstration par identifiant et non d'une inférence `DINOv2` temps réel** — toute image inconnue rebascule automatiquement sur `branch_offline=True`.
+   - Justification du verrou `T >= 1.0` dans [resolver.py](../src/dermatofusion/decision/resolver.py) : interdire `T < 1.0` empêche le durcissement des logits en situation OOD ; le couplage avec un biais additif (`bias`) permet d'atteindre `ECE = 0,003–0,015` sans désactiver ce garde-fou, tandis qu'`InferenceEngine` passe `calibration_temperature=1.0` pour éviter toute double calibration.
    - Toute alerte longitudinale (`should_escalate_longitudinal=True`) force l'émission de `LONGITUDINAL_ESCALATION` même lorsque `delta_risk < 0.10`.
 4. **Application Locale Offline-First (`src/dermatofusion/app/`)** : serveur FastAPI (`create_app`) + interface HTML/CSS/JS autonome (zéro CDN externe), classe CSS corrigée `.zone-AMBER_UNCERTAIN_TELEEXPERTISE`, échappement HTML5 `pattern="[A-Za-z0-9._\-]{1,64}"` compatible Chromium `/v`, champs `CBRNeighbor` réels (`cosine_similarity`, `binary_malignant`, `fine_class`, `hospital_cluster`), bannière non-fermable `RESEARCH USE ONLY (RUO)` / `RESEARCH_PROTOTYPE_BLOCK_DEPLOY`, comparatif `T0 vs T1`, jauge `0.18`/`0.35`, courbe SVG et exports JSON/Markdown.
 

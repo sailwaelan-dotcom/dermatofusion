@@ -21,18 +21,20 @@ DermaFusion est un **outil de recherche en aide au triage dermoscopique**. Son p
 - **Comparaison longitudinale (`T0` vs `T1`)** : compare chaque nouvelle visite à la visite précédente **et** à la visite initiale (`T0`) pour éviter qu'une évolution lente passe inaperçue (croissance en millimètres, augmentation du score de risque, ou dérive visuelle d'aspect).
 - **Cas similaires explicables (`CBR`)** : affiche les 5 lésions de référence les plus proches visuellement (avec diagnostic histologique connu et hôpital d'origine) pour aider à contextualiser la décision.
 
-### Exemples visuels des 3 zones (images publiques `CC-0`)
+### Exemples visuels des 3 zones (images publiques holdout `CC-0`)
 
-> **Mention Domaine Public & RGPD** : Ces 3 captures utilisent exclusivement **3 exemples publics anonymisés sous licence `CC-0` (Domaine Public)** issus de l'archive ouverte ISIC (`ISIC_0000409`, `ISIC_0000410`, `ISIC_0000393`, `Attribution: Anonymous`). Aucune donnée patient privée n'est hébergée dans le dépôt et rien n'enfreint le RGPD hors ces 3 exemples publics d'illustration.
+> **Mention Domaine Public, Zéro Fuite & RGPD** : Ces 3 captures utilisent `convnextv2_base_mskcc.onnx` en mode démo bi-branche sur **3 exemples publics anonymisés sous licence `CC-0` (Domaine Public)** issus strictement du jeu de test holdout `MSKCC` (jamais vus à l'entraînement : `ISIC_0000409`, `ISIC_0000397`, `ISIC_0000393`, `Attribution: Anonymous`, `Preflight = PASS` sur les 3). Aucune donnée patient privée n'est hébergée dans le dépôt et rien n'enfreint le RGPD hors ces 3 exemples publics d'illustration.
 
-| Verdict | Exemple Public `CC-0` | Capture |
+| Verdict | Exemple Public Holdout `CC-0` | Capture Complète |
 |---|---|---|
-| **Vert (`GREEN_LOW_RISK`)** | `ISIC_0000409` (`CC-0`, `nevus`, `0` alerte) | ![Vert](docs/assets/ui_green_cc0.png) |
-| **Suspect (`AMBER_UNCERTAIN_TELEEXPERTISE`)** | `ISIC_0000410` (`CC-0`, `melanoma`, `PREFLIGHT_FAILED`) | ![Suspect](docs/assets/ui_amber_cc0.png) |
-| **Rouge (`RED_PRIORITY_DERMATOLOGY`)** | `ISIC_0000393` (`CC-0`, `melanoma`, `HIGH_ENSEMBLE_DISAGREEMENT`) | ![Rouge](docs/assets/ui_red_cc0.png) |
+| **Vert (`GREEN_LOW_RISK`)** | `ISIC_0000409` (`CC-0`, `nevus`, prob. `0.016`, `0` alerte) | ![Vert](docs/assets/ui_green_cc0.png) |
+| **Suspect (`AMBER_UNCERTAIN_TELEEXPERTISE`)** | `ISIC_0000397` (`CC-0`, `nevus`, prob. `0.229`, `Preflight = PASS`) | ![Suspect](docs/assets/ui_amber_cc0.png) |
+| **Rouge (`RED_PRIORITY_DERMATOLOGY`)** | `ISIC_0000393` (`CC-0`, `melanoma`, prob. `0.782`, `HIGH_ENSEMBLE_DISAGREEMENT`) | ![Rouge](docs/assets/ui_red_cc0.png) |
 
-### Limite clinique honnête
-Nos tests montrent que même les meilleurs modèles mono-image atteignent leurs limites sur les **mélanomes *in situ* millimétriques** (ex. `1–4 mm` excisés à l'hôpital RPA de Sydney face à des nævus atypiques). Sur une photo unique isolée, l'IA ne remplace ni l'examen clinique complet, ni l'historique patient, ni la biopsie.
+### Limites cliniques honnêtes
+- **Spécificité Green insuffisante** : à `98 %` de sensibilité sur la cohorte tertiaire de **Sydney RPA**, `93–98 %` des lésions bénignes restent orientées vers une relecture humaine. Le modèle mono-image ne trie pas encore de façon autonome les cas bénins.
+- **Sous-puissance sur peaux foncées (`Fitzpatrick IV–VI`)** : nos jeux de test externes ne contiennent que **`3` lésions malignes en phototypes `IV–VI`** (`n = 1 836`), interdisant toute garantie statistique d'équité sur peaux foncées à ce stade.
+- **Mélanomes *in situ* millimétriques** : sur une photo unique isolée, l'IA ne remplace ni l'examen clinique complet, ni l'historique patient, ni la biopsie.
 
 ---
 
@@ -46,7 +48,7 @@ DermaFusion a été audité sur **152 944 images réelles issues de 5 hôpitaux 
 
 ### Prochaines étapes nécessaires avant une étude clinique
 1. Constituer une **cohorte prospective multicentrique horodatée** (`T0`, `T+3 mois`, `T+6 mois`) documentant de vraies progressions bénin → malin (absentes des archives publiques ISIC).
-2. Réaliser un essai clinique comparatif évaluant l'apport réel du **suivi longitudinal + bi-branche** sur les cas limites (*in situ* millimétriques) et les phototypes foncés.
+2. Réaliser un essai clinique comparatif évaluant l'apport réel du **suivi longitudinal + bi-branche** sur les cas limites (*in situ* millimétriques) et sur une cohorte **Fitzpatrick `IV–VI` statistiquement alimentée**.
 
 ---
 

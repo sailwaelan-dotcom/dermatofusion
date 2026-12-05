@@ -469,7 +469,7 @@
       const flagsEl = document.getElementById('flagsContainer');
       const modePill = report.branch_offline
         ? '<span class="flag-pill">MONO-BRANCHE (BRANCH_OFFLINE)</span>'
-        : '<span class="flag-pill" style="border-color:#10b981;color:#6ee7b7;">MODE BI-BRANCHE (ConvNeXtV2 + DINOv2)</span>';
+        : '<span class="flag-pill" style="border-color:#10b981;color:#6ee7b7;">MODE DÉMO BI-BRANCHE (ConvNeXtV2 ONNX + DINOv2 pré-calculé)</span>';
       const allFlags = [...(dec.escalation_flags || []), ...(report.longitudinal.flags || [])];
       flagsEl.innerHTML = modePill + allFlags.map(f => `<span class="flag-pill">${escapeHtml(f)}</span>`).join('');
 

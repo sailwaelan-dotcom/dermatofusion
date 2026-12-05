@@ -17,7 +17,7 @@ DermaFusion is a **Research Use Only** dermatology vision and decision-support r
 
 ## Patient Data, PHI/PII & Third-Party Redistribution
 - Never commit raw patient images, clinical records, Parquet registries (`/data/`), WebDataset shards (`/shards/`), embedding stores (`/embeddings/`), or model weights (`*.pth`, `*.pt`, `*.safetensors`, `*.onnx`).
-- Only public ISIC Archive v2 metadata/collection IDs, synthetic unit-test fixtures, and **3 illustrative UI documentation screenshots** ([docs/assets/ui_green_cc0.png](docs/assets/ui_green_cc0.png), [docs/assets/ui_amber_cc0.png](docs/assets/ui_amber_cc0.png), [docs/assets/ui_red_cc0.png](docs/assets/ui_red_cc0.png)) displaying publicly accessible, de-identified **`CC-0` (Public Domain)** ISIC Archive examples (`ISIC_0000409`, `ISIC_0000410`, `ISIC_0000393`) are permitted in source control — nothing breaches GDPR outside these 3 public illustrative examples.
+- Only public ISIC Archive v2 metadata/collection IDs, synthetic unit-test fixtures, and **3 illustrative UI documentation screenshots** ([docs/assets/ui_green_cc0.png](docs/assets/ui_green_cc0.png), [docs/assets/ui_amber_cc0.png](docs/assets/ui_amber_cc0.png), [docs/assets/ui_red_cc0.png](docs/assets/ui_red_cc0.png)) displaying strictly held-out, publicly accessible, de-identified **`CC-0` (Public Domain)** ISIC Archive examples (`ISIC_0000409`, `ISIC_0000397`, `ISIC_0000393`) are permitted in source control — nothing breaches GDPR outside these 3 public illustrative examples.
 - ISIC images and gated third-party weights (`DINOv3`, `MedSigLIP-448`, `PanDerm`, `DermLIP`) are **not redistributed** by this repository; users must accept upstream license terms directly.
 
 ## Dual-Track Provenance & Policy-as-Code Gates
