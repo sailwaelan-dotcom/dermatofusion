@@ -307,3 +307,109 @@ def test_fastapi_ruo_app_endpoints(tmp_path: Path) -> None:
     md_resp = client.get(f"/api/visits/{visit_id_0}/export.md")
     assert md_resp.status_code == 200
     assert "RESEARCH USE ONLY (RUO)" in md_resp.text
+
+
+def test_precomputed_dinov2_bank_dual_branch_and_unknown_fallback(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rng = np.random.default_rng(99)
+    train_emb = rng.normal(0.0, 0.05, size=(40, 8)).astype(np.float32)
+    train_emb[:, 0] += 1.0
+
+    emb_dir = tmp_path / "dinov2"
+    emb_dir.mkdir()
+    np.save(emb_dir / "embeddings.npy", train_emb[:5])
+    pq.write_table(
+        pa.table(
+            {
+                "isic_id": [f"ISIC_{i:07d}" for i in range(5)],
+                "row_index": list(range(5)),
+            }
+        ),
+        emb_dir / "index.parquet",
+    )
+    pred_path = tmp_path / "preds.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "isic_id": [f"ISIC_{i:07d}" for i in range(5)],
+                "vision_cal_prob": [0.04, 0.05, 0.25, 0.70, 0.85],
+            }
+        ),
+        pred_path,
+    )
+
+    ood = EmbeddingOODDetector.fit(
+        train_emb,
+        license_tiers=[DataLicenseTier.OSI_PERMISSIVE] * len(train_emb),
+        weight_licenses=[WeightLicense.APACHE_2_0],
+        backbone_keys=["dinov2_large_reg4"],
+        id_quantile=0.95,
+    )
+    ood_dir = tmp_path / "ood"
+    ood.save(ood_dir)
+
+    cbr_records = [
+        EmbeddingRecord(
+            row_index=i,
+            isic_id=f"ISIC_{i:07d}",
+            shard_name="shard_00000.tar",
+            pre_norm_l2=1.0,
+            fine_class="NV" if i < 4 else "MEL",
+            binary_malignant=i >= 4,
+            hospital_cluster="hiba",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+            diagnosis_confirm_type="histopathology",
+        )
+        for i in range(5)
+    ]
+    cbr = CaseBasedRetriever.fit(
+        train_emb[:5],
+        cbr_records,
+        weight_licenses=[WeightLicense.APACHE_2_0],
+        backbone_keys=["dinov2_large_reg4"],
+    )
+    cbr_dir = tmp_path / "cbr"
+    cbr.save(cbr_dir)
+
+    class _LowRiskBranch:
+        model_path = Path("fake_convnextv2.onnx")
+
+        def predict(self, _image: Path | Image.Image) -> tuple[float, float, float]:
+            return -3.0, 0.05, 0.05
+
+    app = create_app(
+        ood_dir=ood_dir,
+        cbr_dir=cbr_dir,
+        embeddings_dir=emb_dir,
+        second_branch_parquet=pred_path,
+        runtime_dir=tmp_path / "rt",
+    )
+    # Inject fake ONNX branch on the app's engine? Test directly via InferenceEngine
+    # and also check /api/health reports second_branch_loaded=True.
+    client = TestClient(app)
+    health = client.get("/api/health").json()
+    assert health["embeddings_loaded"] is True
+    assert health["second_branch_loaded"] is True
+
+    engine = InferenceEngine(
+        ood_dir=ood_dir,
+        cbr_dir=cbr_dir,
+        embeddings_dir=emb_dir,
+        second_branch_parquet=pred_path,
+    )
+    engine.onnx_branch = _LowRiskBranch()  # type: ignore[assignment]
+
+    known_img = _make_crisp_lesion_image(tmp_path / "ISIC_0000001.png", seed=12)
+    rep_green = engine.analyze_image(known_img, save_visit=False)
+    assert rep_green.branch_offline is False
+    assert rep_green.second_branch_prob == pytest.approx(0.05)
+    assert rep_green.decision.triage_zone == TriageZone.GREEN_LOW_RISK
+    assert rep_green.decision.escalation_flags == []
+    assert len(rep_green.cbr_neighbors) == 5
+
+    unknown_img = _make_crisp_lesion_image(tmp_path / "random_photo.png", seed=13)
+    rep_unknown = engine.analyze_image(unknown_img, save_visit=False)
+    assert rep_unknown.branch_offline is True
+    assert rep_unknown.decision.triage_zone != TriageZone.GREEN_LOW_RISK

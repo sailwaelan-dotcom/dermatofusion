@@ -32,6 +32,8 @@ def create_app(
     onnx_path: Path | None = None,
     ood_dir: Path | None = None,
     cbr_dir: Path | None = None,
+    embeddings_dir: Path | None = None,
+    second_branch_parquet: Path | None = None,
     runtime_dir: Path = Path("runtime_data"),
     temperature: float = 1.719557,
     bias: float = -2.163619,
@@ -47,6 +49,8 @@ def create_app(
         onnx_path=onnx_path,
         ood_dir=ood_dir,
         cbr_dir=cbr_dir,
+        embeddings_dir=embeddings_dir,
+        second_branch_parquet=second_branch_parquet,
         history_db=db_path,
         temperature=temperature,
         bias=bias,
@@ -79,6 +83,11 @@ def create_app(
             ),
             "ood_loaded": engine.ood_detector is not None,
             "cbr_loaded": engine.cbr_retriever is not None,
+            "embeddings_loaded": engine.precomputed_bank is not None,
+            "second_branch_loaded": (
+                engine.precomputed_bank is not None
+                and engine.precomputed_bank.has_predictions
+            ),
             "runtime_dir": str(runtime_root),
         }
 
@@ -118,6 +127,7 @@ def create_app(
                 anatomical_site=anatomical_site,
                 clinical_red_flag=clinical_red_flag,
                 notes=notes,
+                source_filename=image.filename,
                 top_k=max(1, min(20, int(top_k))),
                 save_visit=True,
             )

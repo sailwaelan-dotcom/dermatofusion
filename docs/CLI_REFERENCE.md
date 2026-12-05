@@ -304,7 +304,7 @@ dermatofusion predict \
 ```
 
 - `--image` *(Path, requis)*.
-- `--onnx`, `--ood-dir`, `--cbr-dir`, `--output` *(Path, optionnels)*.
+- `--onnx`, `--ood-dir`, `--cbr-dir`, `--embeddings-dir`, `--second-branch-parquet`, `--output` *(Path, optionnels)*.
 - `--history-db` *(Path, défaut `runtime_data/dermatofusion.sqlite`)*.
 - `--patient-id`, `--lesion-id`, `--anatomical-site` *(str, optionnels)*, `--notes` *(str, défaut `""`)*.
 - `--diameter-mm` *(float, optionnel)*, `--clinical-red-flag` *(flag booléen)*.
@@ -338,5 +338,5 @@ dermatofusion serve \
 ```
 
 - `--host` *(str, défaut `127.0.0.1`)*, `--port` *(int, défaut `8000`)*.
-- `--onnx`, `--ood-dir`, `--cbr-dir` *(Path, optionnels)*, `--runtime-dir` *(Path, défaut `runtime_data`)*.
+- `--onnx`, `--ood-dir`, `--cbr-dir`, `--embeddings-dir`, `--second-branch-parquet` *(Path, optionnels)*, `--runtime-dir` *(Path, défaut `runtime_data`)*.
 - `--temperature` *(float, défaut `1.719557`)*, `--bias` *(float, défaut `-2.163619`)*.

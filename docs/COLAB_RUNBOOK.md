@@ -119,5 +119,5 @@ Une fois le fichier `convnextv2_base_*.onnx` rapatrié depuis Google Drive (par 
 
 ```bash
 uv pip install --python .venv/Scripts/python.exe -e ".[dev,edge]"
-dermatofusion serve --onnx scratch/convnextv2_base_hiba.onnx --runtime-dir runtime_data
+dermatofusion serve --onnx scratch/convnextv2_base_hiba.onnx --embeddings-dir embeddings/dinov2_large_reg4 --second-branch-parquet reports/phase1_l4_commercial_osi_dinov2_logistic/artifacts/fold_hiba_predictions.parquet --runtime-dir runtime_data
 ```

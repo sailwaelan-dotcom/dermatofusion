@@ -6,6 +6,8 @@ from dermatofusion.inference.engine import (
     InferenceEngine,
     InferenceReport,
     OnnxConvNeXtBranch,
+    PrecomputedDINOv2Bank,
+    extract_isic_id,
     preprocess_image_for_convnext,
 )
 from dermatofusion.inference.preflight import (
@@ -20,8 +22,10 @@ __all__ = [
     "InferenceEngine",
     "InferenceReport",
     "OnnxConvNeXtBranch",
+    "PrecomputedDINOv2Bank",
     "PreflightConfig",
     "PreflightResult",
+    "extract_isic_id",
     "preprocess_image_for_convnext",
     "run_image_preflight",
 ]

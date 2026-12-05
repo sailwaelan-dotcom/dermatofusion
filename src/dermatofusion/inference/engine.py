@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow.parquet as pq
 from PIL import Image, ImageOps
 
 from dermatofusion.decision.resolver import (
@@ -53,6 +55,81 @@ def _sigmoid(logit: float) -> float:
         return 1.0 / (1.0 + z)
     z = math.exp(logit)
     return z / (1.0 + z)
+
+
+def _logit(prob: float) -> float:
+    p = min(max(float(prob), 1e-6), 1.0 - 1e-6)
+    return math.log(p / (1.0 - p))
+
+
+_ISIC_ID_RE = re.compile(r"(ISIC_\d+)", re.IGNORECASE)
+
+
+def extract_isic_id(name: str | None) -> str | None:
+    """Extract canonical uppercase ISIC_XXXX identifier from a filename if present."""
+    if not name:
+        return None
+    match = _ISIC_ID_RE.search(name)
+    return match.group(1).upper() if match else None
+
+
+class PrecomputedDINOv2Bank:
+    """Memory-mapped lookup bank of real DINOv2 embeddings and probe predictions."""
+
+    def __init__(
+        self,
+        embeddings_dir: Path,
+        predictions_parquet: Path | None = None,
+        *,
+        prob_column: str = "vision_cal_prob",
+    ) -> None:
+        emb_root = Path(embeddings_dir)
+        npy_path = emb_root / "embeddings.npy"
+        idx_path = emb_root / "index.parquet"
+        if not npy_path.exists() or not idx_path.exists():
+            raise FileNotFoundError(
+                f"Expected embeddings.npy and index.parquet in {emb_root}"
+            )
+        self._embeddings = np.load(npy_path, mmap_mode="r")
+        idx_table = pq.read_table(idx_path, columns=["isic_id", "row_index"])
+        isic_col = idx_table.column("isic_id").to_pylist()
+        row_col = idx_table.column("row_index").to_pylist()
+        self._id_to_row: dict[str, int] = {
+            str(iid).upper(): int(ridx)
+            for iid, ridx in zip(isic_col, row_col, strict=True)
+        }
+        self._id_to_prob: dict[str, float] = {}
+        if predictions_parquet is not None and Path(predictions_parquet).exists():
+            pred_table = pq.read_table(
+                predictions_parquet,
+                columns=["isic_id", prob_column],
+            )
+            p_ids = pred_table.column("isic_id").to_pylist()
+            p_vals = pred_table.column(prob_column).to_pylist()
+            self._id_to_prob = {
+                str(iid).upper(): float(val)
+                for iid, val in zip(p_ids, p_vals, strict=True)
+                if val is not None
+            }
+
+    @property
+    def has_predictions(self) -> bool:
+        """Return True if second-branch DINOv2 predictions are loaded."""
+        return bool(self._id_to_prob)
+
+    def lookup(self, isic_id: str | None) -> tuple[np.ndarray | None, float | None]:
+        """Return ``(embedding_f32, second_branch_prob)`` for a known ISIC ID."""
+        if not isic_id:
+            return None, None
+        key = isic_id.upper()
+        row_idx = self._id_to_row.get(key)
+        emb = (
+            np.array(self._embeddings[row_idx], dtype=np.float32, copy=True)
+            if row_idx is not None
+            else None
+        )
+        prob = self._id_to_prob.get(key)
+        return emb, prob
 
 
 def preprocess_image_for_convnext(image: Path | Image.Image, size: int = 384) -> np.ndarray:
@@ -137,13 +214,14 @@ class InferenceReport:
     onnx_logit: float | None
     raw_malignancy_prob: float
     calibrated_malignancy_prob: float
-    branch_offline: bool
-    branch_disagreement: float
-    ood_distance: float | None
-    ood_abstain: bool
-    preflight: PreflightResult
-    decision: TriageDecision
-    longitudinal: LongitudinalComparison
+    second_branch_prob: float | None = None
+    branch_offline: bool = True
+    branch_disagreement: float = 0.0
+    ood_distance: float | None = None
+    ood_abstain: bool = False
+    preflight: PreflightResult = field(default=...)  # type: ignore[assignment]
+    decision: TriageDecision = field(default=...)  # type: ignore[assignment]
+    longitudinal: LongitudinalComparison = field(default=...)  # type: ignore[assignment]
     cbr_neighbors: list[CBRNeighbor] = field(default_factory=list)
     visit_record: VisitRecord | None = None
 
@@ -160,6 +238,11 @@ class InferenceReport:
             "onnx_logit": round(self.onnx_logit, 6) if self.onnx_logit is not None else None,
             "raw_malignancy_prob": round(self.raw_malignancy_prob, 6),
             "calibrated_malignancy_prob": round(self.calibrated_malignancy_prob, 6),
+            "second_branch_prob": (
+                round(self.second_branch_prob, 6)
+                if self.second_branch_prob is not None
+                else None
+            ),
             "branch_offline": self.branch_offline,
             "branch_disagreement": round(self.branch_disagreement, 6),
             "ood_distance": (
@@ -212,6 +295,10 @@ class InferenceReport:
             f"- **System 1 Summary**: {self.decision.summary_fr}",
             f"- **Calibrated Malignancy Prob**: `{self.calibrated_malignancy_prob:.4f}` "
             f"(raw `{self.raw_malignancy_prob:.4f}`)",
+            f"- **Second Branch Prob (DINOv2)**: "
+            f"`{self.second_branch_prob:.4f}`"
+            if self.second_branch_prob is not None
+            else "- **Second Branch Prob (DINOv2)**: `None (offline)`",
             f"- **Branch Offline (Single-Branch Guard)**: `{self.branch_offline}`",
             f"- **Escalation Flags**: "
             f"`{[f.value for f in self.decision.escalation_flags]}`",
@@ -287,6 +374,8 @@ class InferenceEngine:
         onnx_path: Path | None = None,
         ood_dir: Path | None = None,
         cbr_dir: Path | None = None,
+        embeddings_dir: Path | None = None,
+        second_branch_parquet: Path | None = None,
         history_db: Path | None = None,
         temperature: float = 1.719557,
         bias: float = -2.163619,
@@ -312,6 +401,11 @@ class InferenceEngine:
             if cbr_dir is not None and cbr_dir.exists()
             else None
         )
+        self.precomputed_bank = (
+            PrecomputedDINOv2Bank(embeddings_dir, second_branch_parquet)
+            if embeddings_dir is not None and embeddings_dir.exists()
+            else None
+        )
         self.history_store = (
             LesionHistoryStore(history_db) if history_db is not None else None
         )
@@ -335,6 +429,7 @@ class InferenceEngine:
         notes: str = "",
         dinov2_embedding: np.ndarray | list[float] | None = None,
         second_branch_prob: float | None = None,
+        source_filename: str | None = None,
         top_k: int = 5,
         save_visit: bool = True,
     ) -> InferenceReport:
@@ -349,33 +444,51 @@ class InferenceEngine:
 
         onnx_logit: float | None = None
         if self.onnx_branch is not None:
-            onnx_logit, raw_prob, calibrated_prob = self.onnx_branch.predict(img_path)
+            onnx_logit, raw_prob, onnx_cal_prob = self.onnx_branch.predict(img_path)
             onnx_offline = False
             onnx_name: str | None = self.onnx_branch.model_path.name
         else:
             raw_prob = 0.5
-            calibrated_prob = 0.5
+            onnx_cal_prob = 0.5
             onnx_offline = True
             onnx_name = None
 
-        # Single-branch local ONNX mode keeps branch_offline=True so System 1
-        # never emits silent GREEN_LOW_RISK without dual-branch confirmation.
-        if second_branch_prob is not None and not onnx_offline:
+        emb_vec: np.ndarray | None = None
+        resolved_second_prob = second_branch_prob
+        if self.precomputed_bank is not None:
+            isic_key = extract_isic_id(source_filename) or extract_isic_id(img_path.name)
+            bank_emb, bank_prob = self.precomputed_bank.lookup(isic_key)
+            if dinov2_embedding is None and bank_emb is not None:
+                emb_vec = bank_emb
+            if resolved_second_prob is None and bank_prob is not None:
+                resolved_second_prob = bank_prob
+
+        if emb_vec is None:
+            if dinov2_embedding is not None:
+                emb_vec = np.asarray(dinov2_embedding, dtype=np.float32).ravel()
+            elif self.embedding_extractor is not None:
+                with Image.open(img_path) as opened:
+                    emb_vec = np.asarray(
+                        self.embedding_extractor(
+                            ImageOps.exif_transpose(opened).convert("RGB")
+                        ),
+                        dtype=np.float32,
+                    ).ravel()
+
+        # Dual-branch logit-mean when both ONNX and DINOv2 branch are active;
+        # otherwise keep branch_offline=True so System 1 blocks silent GREEN.
+        if resolved_second_prob is not None and not onnx_offline:
             branch_offline = False
-            branch_disagreement = abs(float(calibrated_prob) - float(second_branch_prob))
+            branch_disagreement = abs(float(onnx_cal_prob) - float(resolved_second_prob))
+            calibrated_prob = float(
+                _sigmoid(
+                    0.5 * (_logit(onnx_cal_prob) + _logit(float(resolved_second_prob)))
+                )
+            )
         else:
             branch_offline = True
             branch_disagreement = 0.0
-
-        emb_vec: np.ndarray | None = None
-        if dinov2_embedding is not None:
-            emb_vec = np.asarray(dinov2_embedding, dtype=np.float32).ravel()
-        elif self.embedding_extractor is not None:
-            with Image.open(img_path) as opened:
-                emb_vec = np.asarray(
-                    self.embedding_extractor(ImageOps.exif_transpose(opened).convert("RGB")),
-                    dtype=np.float32,
-                ).ravel()
+            calibrated_prob = float(onnx_cal_prob)
 
         ood_distance: float | None = None
         ood_abstain = False
@@ -476,6 +589,7 @@ class InferenceEngine:
             onnx_logit=onnx_logit,
             raw_malignancy_prob=raw_prob,
             calibrated_malignancy_prob=calibrated_prob,
+            second_branch_prob=resolved_second_prob,
             branch_offline=branch_offline,
             branch_disagreement=branch_disagreement,
             ood_distance=ood_distance,

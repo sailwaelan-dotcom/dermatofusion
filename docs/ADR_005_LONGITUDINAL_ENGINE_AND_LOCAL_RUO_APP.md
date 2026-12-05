@@ -48,8 +48,9 @@ Les métadonnées publiques ISIC ne contiennent **pas d'horodatage d'acquisition
    - Auto-détection de la résolution d'entrée ONNX (`384x384` pour `convnextv2_base_hiba.onnx` au lieu d'un `224x224` codé en dur qui aurait provoqué un crash `onnxruntime`).
    - Garde-fou `DecisionPolicy(calibration_temperature=1.0)` évitant une double calibration par température sur des probabilités déjà calibrées (`T=1.719557`, `bias=-2.163619`).
    - En mode mono-branche locale, `branch_offline=True` est forcé : System 1 interdit tout verdict `GREEN_LOW_RISK`.
+   - En mode **bi-branche vérifiée** (`PrecomputedDINOv2Bank` via `--embeddings-dir` et `--second-branch-parquet`), les images ISIC identifiées par `ISIC_XXXX` associent le score live `ConvNeXtV2` ONNX au vecteur et au score `DINOv2` pré-calculés (`branch_offline=False`, fusion logit-mean, OOD + CBR Top-K) ; toute image inconnue rebascule automatiquement sur `branch_offline=True`.
    - Toute alerte longitudinale (`should_escalate_longitudinal=True`) force l'émission de `LONGITUDINAL_ESCALATION` même lorsque `delta_risk < 0.10`.
-4. **Application Locale Offline-First (`src/dermatofusion/app/`)** : serveur FastAPI (`create_app`) + interface HTML/CSS/JS autonome (zéro CDN externe), classe CSS corrigée `.zone-AMBER_UNCERTAIN_TELEEXPERTISE`, champs `CBRNeighbor` réels (`cosine_similarity`, `binary_malignant`, `fine_class`, `hospital_cluster`), bannière non-fermable `RESEARCH USE ONLY (RUO)` / `RESEARCH_PROTOTYPE_BLOCK_DEPLOY`, comparatif `T0 vs T1`, jauge `0.18`/`0.35`, courbe SVG et exports JSON/Markdown.
+4. **Application Locale Offline-First (`src/dermatofusion/app/`)** : serveur FastAPI (`create_app`) + interface HTML/CSS/JS autonome (zéro CDN externe), classe CSS corrigée `.zone-AMBER_UNCERTAIN_TELEEXPERTISE`, échappement HTML5 `pattern="[A-Za-z0-9._\-]{1,64}"` compatible Chromium `/v`, champs `CBRNeighbor` réels (`cosine_similarity`, `binary_malignant`, `fine_class`, `hospital_cluster`), bannière non-fermable `RESEARCH USE ONLY (RUO)` / `RESEARCH_PROTOTYPE_BLOCK_DEPLOY`, comparatif `T0 vs T1`, jauge `0.18`/`0.35`, courbe SVG et exports JSON/Markdown.
 
 ---
 

@@ -699,6 +699,8 @@ def _cmd_predict(args: argparse.Namespace) -> int:
         onnx_path=args.onnx,
         ood_dir=args.ood_dir,
         cbr_dir=args.cbr_dir,
+        embeddings_dir=args.embeddings_dir,
+        second_branch_parquet=args.second_branch_parquet,
         history_db=None if args.no_save else args.history_db,
         temperature=args.temperature,
         bias=args.bias,
@@ -785,6 +787,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         onnx_path=args.onnx,
         ood_dir=args.ood_dir,
         cbr_dir=args.cbr_dir,
+        embeddings_dir=args.embeddings_dir,
+        second_branch_parquet=args.second_branch_parquet,
         runtime_dir=args.runtime_dir,
         temperature=args.temperature,
         bias=args.bias,
@@ -1121,6 +1125,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pred.add_argument("--onnx", type=Path, default=None)
     p_pred.add_argument("--ood-dir", type=Path, default=None)
     p_pred.add_argument("--cbr-dir", type=Path, default=None)
+    p_pred.add_argument("--embeddings-dir", type=Path, default=None)
+    p_pred.add_argument("--second-branch-parquet", type=Path, default=None)
     p_pred.add_argument(
         "--history-db",
         type=Path,
@@ -1163,6 +1169,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--onnx", type=Path, default=None)
     p_srv.add_argument("--ood-dir", type=Path, default=None)
     p_srv.add_argument("--cbr-dir", type=Path, default=None)
+    p_srv.add_argument("--embeddings-dir", type=Path, default=None)
+    p_srv.add_argument("--second-branch-parquet", type=Path, default=None)
     p_srv.add_argument(
         "--runtime-dir",
         type=Path,

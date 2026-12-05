@@ -217,10 +217,10 @@
           <input id="imageInput" name="image" type="file" accept="image/*" required />
 
           <label for="patientId">Identifiant Patient</label>
-          <input id="patientId" name="patient_id" type="text" value="PAT_001" pattern="[A-Za-z0-9._-]{1,64}" required />
+          <input id="patientId" name="patient_id" type="text" value="PAT_001" pattern="[A-Za-z0-9._\-]{1,64}" required />
 
           <label for="lesionId">Identifiant Lésion</label>
-          <input id="lesionId" name="lesion_id" type="text" value="LES_A" pattern="[A-Za-z0-9._-]{1,64}" required />
+          <input id="lesionId" name="lesion_id" type="text" value="LES_A" pattern="[A-Za-z0-9._\-]{1,64}" required />
 
           <label for="diameterMm">Diamètre mesuré (mm, optionnel)</label>
           <input id="diameterMm" name="diameter_mm" type="number" step="0.1" min="0" placeholder="ex. 6.5" />
@@ -272,8 +272,16 @@
 
           <div class="metrics-grid">
             <div class="metric-box">
-              <div class="metric-label">Prob. Calibrée</div>
+              <div class="metric-label">Prob. Fusionnée</div>
               <div class="metric-val" id="calProbVal">-</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Prob. DINOv2 (B2)</div>
+              <div class="metric-val" id="secondProbVal">-</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Écart Branches</div>
+              <div class="metric-val" id="disagreementVal">-</div>
             </div>
             <div class="metric-box">
               <div class="metric-label">Delta Risque</div>
@@ -343,8 +351,9 @@
       const data = await res.json();
       document.getElementById('deployStatusPill').textContent = data.model_deployment_status || 'RESEARCH_PROTOTYPE_BLOCK_DEPLOY';
       const onnxState = data.onnx_loaded ? `ONNX: ${data.onnx_model_name}` : 'ONNX: hors-ligne (fail-safe)';
+      const d2State = data.second_branch_loaded ? 'actif' : 'off';
       document.getElementById('healthSummary').textContent =
-        `${onnxState} | OOD: ${data.ood_loaded ? 'actif' : 'off'} | CBR: ${data.cbr_loaded ? 'actif' : 'off'}`;
+        `${onnxState} | DINOv2-B2: ${d2State} | OOD: ${data.ood_loaded ? 'actif' : 'off'} | CBR: ${data.cbr_loaded ? 'actif' : 'off'}`;
     }
 
     async function loadLesions() {
@@ -448,10 +457,19 @@
       document.getElementById('recommendedAction').textContent = dec.summary_fr;
 
       const flagsEl = document.getElementById('flagsContainer');
+      const modePill = report.branch_offline
+        ? '<span class="flag-pill">MONO-BRANCHE (BRANCH_OFFLINE)</span>'
+        : '<span class="flag-pill" style="border-color:#10b981;color:#6ee7b7;">MODE BI-BRANCHE (ConvNeXtV2 + DINOv2)</span>';
       const allFlags = [...(dec.escalation_flags || []), ...(report.longitudinal.flags || [])];
-      flagsEl.innerHTML = allFlags.map(f => `<span class="flag-pill">${f}</span>`).join('');
+      flagsEl.innerHTML = modePill + allFlags.map(f => `<span class="flag-pill">${f}</span>`).join('');
 
-      document.getElementById('calProbVal').textContent = report.calibrated_malignancy_prob.toFixed(3);
+      document.getElementById('calProbVal').textContent = dec.calibrated_risk_score.toFixed(3);
+      document.getElementById('secondProbVal').textContent =
+        report.second_branch_prob !== null && report.second_branch_prob !== undefined
+          ? report.second_branch_prob.toFixed(3)
+          : 'N/A';
+      document.getElementById('disagreementVal').textContent =
+        report.branch_offline ? 'N/A' : report.branch_disagreement.toFixed(3);
       document.getElementById('deltaRiskVal').textContent =
         report.longitudinal.delta_risk !== null ? report.longitudinal.delta_risk.toFixed(3) : 'T0';
       document.getElementById('driftVal').textContent =
