@@ -112,3 +112,12 @@ L'adaptateur `ColabBackend` (`src/dermatofusion/experiments/backends.py`) sépar
 - **Fichiers `> 100 Mo` (`embeddings.npy`)** : découper en chunks binaires de `16 MiB`, uploader séquentiellement, réassembler puis vérifier le `embeddings_sha256` avant de lancer le calcul.
 - **Isolation mémoire (`exit 137` / `rc=-9`)** : exécuter chaque commande `run-phase1-probes` / `eval-phase2-fusion` dans son propre `subprocess.run(...)`, et utiliser `colab new --high-mem` (`51 Go` RAM, `8` vCPUs) lorsque `n_train > 90k` (sur CPU standard `12,7 Go` RAM, `vienna_queensland_milk` inclus provoque un OOM). Au-delà de `2 688` dimensions concaténées sur `150k` lignes (`rs_v2_fused3`), même `51 Go` RAM OOM sur CPU : privilégier la **fusion tardive par logits** (`eval-inner-candidate` / `eval-phase2-fusion`).
 - **Extinction garantie** : toujours enchaîner `uvx --from google-colab-cli colab --auth adc stop -s <session>` et vérifier `uvx --from google-colab-cli colab --auth adc ls` (`No active sessions found`).
+
+## 8. Exécution locale post-Colab (ONNX + Workbench RUO)
+
+Une fois le fichier `convnextv2_base_*.onnx` rapatrié depuis Google Drive (par ex. via `gdrive readonly download 1Ybi71k56Q8_a_qR4iIMFmYN8sVVt0u_C --out scratch/convnextv2_base_hiba.onnx` sans consommer de CU Colab), l'inférence locale s'exécute sur CPU :
+
+```bash
+uv pip install --python .venv/Scripts/python.exe -e ".[dev,edge]"
+dermatofusion serve --onnx scratch/convnextv2_base_hiba.onnx --runtime-dir runtime_data
+```

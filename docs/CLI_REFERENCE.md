@@ -286,3 +286,57 @@ dermatofusion record-experiment \
 ```
 
 - `--entry-json` *(Path, requis)*, `--ledger` *(Path, défaut `experiments/ledger.jsonl`)*, `--surface-manifest` *(Path, défaut `configs/experiments/immutable_surface.json`)*, `--max-tier1` *(int, défaut `5`)*, `--max-stalls` *(int, défaut `3`)*, `--max-external` *(int, défaut `3`)*.
+
+---
+
+## 16. `predict` — Inférence locale RUO (Preflight + ONNX + Longitudinal + System 1)
+Exécute le contrôle qualité image (`run_image_preflight`), la branche ONNX CPU (`OnnxConvNeXtBranch`), la détection OOD / recherche CBR optionnelles, la comparaison longitudinale (`T0` -> `T1+`) et l'arbitre System 1 (`resolve_triage_decision`). En mode mono-branche locale, `branch_offline=True` interdit tout `GREEN_LOW_RISK`.
+
+```bash
+dermatofusion predict \
+  --image path/to/lesion.png \
+  --onnx path/to/convnextv2_base_hiba.onnx \
+  --history-db runtime_data/dermatofusion.sqlite \
+  --patient-id PAT_001 \
+  --lesion-id LES_A \
+  --diameter-mm 6.2 \
+  --format markdown
+```
+
+- `--image` *(Path, requis)*.
+- `--onnx`, `--ood-dir`, `--cbr-dir`, `--output` *(Path, optionnels)*.
+- `--history-db` *(Path, défaut `runtime_data/dermatofusion.sqlite`)*.
+- `--patient-id`, `--lesion-id`, `--anatomical-site` *(str, optionnels)*, `--notes` *(str, défaut `""`)*.
+- `--diameter-mm` *(float, optionnel)*, `--clinical-red-flag` *(flag booléen)*.
+- `--temperature` *(float, défaut `1.719557`)*, `--bias` *(float, défaut `-2.163619`)*.
+- `--top-k` *(int, défaut `5`)*, `--no-save` *(flag booléen)*, `--format` (`json` | `markdown`, défaut `json`).
+
+---
+
+## 17. `history` — Consultation de l'historique longitudinal SQLite
+Liste les lésions suivies ou affiche la chronologie complète (`T0`, `T1`, ...) d'un couple `(patient_id, lesion_id)`.
+
+```bash
+dermatofusion history --history-db runtime_data/dermatofusion.sqlite --patient-id PAT_001 --lesion-id LES_A
+```
+
+- `--history-db` *(Path, défaut `runtime_data/dermatofusion.sqlite`)*.
+- `--patient-id`, `--lesion-id` *(str, optionnels)*.
+- `--format` (`table` | `json`, défaut `table`).
+
+---
+
+## 18. `serve` — Application web locale RUO (FastAPI offline-first)
+Démarre le serveur local FastAPI (`src/dermatofusion/app/server.py`) et l'interface web offline-first (`T0` vs `T1`, sparkline SVG, drapeaux System 1, bannière `RESEARCH_PROTOTYPE_BLOCK_DEPLOY`, export JSON/Markdown).
+
+```bash
+dermatofusion serve \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --onnx path/to/convnextv2_base_hiba.onnx \
+  --runtime-dir runtime_data
+```
+
+- `--host` *(str, défaut `127.0.0.1`)*, `--port` *(int, défaut `8000`)*.
+- `--onnx`, `--ood-dir`, `--cbr-dir` *(Path, optionnels)*, `--runtime-dir` *(Path, défaut `runtime_data`)*.
+- `--temperature` *(float, défaut `1.719557`)*, `--bias` *(float, défaut `-2.163619`)*.

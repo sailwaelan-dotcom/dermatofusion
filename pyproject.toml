@@ -47,6 +47,7 @@ edge = [
     "opencv-python-headless>=4.9",
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    "python-multipart>=0.0.9",
 ]
 
 [project.scripts]
@@ -54,6 +55,9 @@ dermatofusion = "dermatofusion.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"dermatofusion.app" = ["static/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

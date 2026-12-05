@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DermaFusion — Workbench Longitudinal &amp; Triage RUO</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --green: #10b981;
+      --banner-bg: #7f1d1d;
+      --banner-border: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .ruo-banner {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: var(--banner-bg);
+      border-bottom: 2px solid var(--banner-border);
+      padding: 10px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .status-pill {
+      background: #0f172a;
+      color: #fca5a5;
+      border: 1px solid #f87171;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .container {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 980px) {
+      .container { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    h1, h2, h3 { margin: 0 0 12px 0; font-weight: 600; }
+    h1 { font-size: 19px; }
+    h2 { font-size: 15px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; margin-top: 10px; }
+    input[type="text"], input[type="number"], textarea {
+      width: 100%;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 14px;
+    }
+    input[type="file"] { width: 100%; font-size: 13px; color: var(--muted); }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+    button {
+      background: var(--accent);
+      color: #082f49;
+      border: none;
+      padding: 10px 14px;
+      border-radius: 6px;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button.secondary {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+    .zone-badge {
+      display: inline-block;
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 13px;
+      font-family: ui-monospace, monospace;
+    }
+    .zone-RED_PRIORITY_DERMATOLOGY { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid var(--red); }
+    .zone-AMBER_UNCERTAIN_TELEEXPERTISE { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid var(--amber); }
+    .zone-GREEN_LOW_RISK { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border: 1px solid var(--green); }
+    .flag-pill {
+      display: inline-block;
+      background: #1e293b;
+      border: 1px solid #475569;
+      color: #e2e8f0;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-family: ui-monospace, monospace;
+      margin: 2px 4px 2px 0;
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .metric-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .metric-label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .metric-val { font-size: 18px; font-weight: 700; margin-top: 4px; font-family: ui-monospace, monospace; }
+    .drift-gauge-wrap { margin-top: 14px; }
+    .drift-bar {
+      position: relative;
+      height: 14px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #10b981 0%, #10b981 36%, #f59e0b 36%, #f59e0b 70%, #ef4444 70%, #ef4444 100%);
+      border: 1px solid var(--border);
+      margin-top: 6px;
+    }
+    .drift-marker {
+      position: absolute;
+      top: -4px;
+      width: 4px;
+      height: 20px;
+      background: #ffffff;
+      border: 1px solid #020617;
+      border-radius: 2px;
+      transform: translateX(-50%);
+    }
+    .compare-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .img-frame {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      text-align: center;
+    }
+    .img-frame img {
+      max-width: 100%;
+      max-height: 260px;
+      border-radius: 4px;
+      object-fit: contain;
+    }
+    .lesion-item {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      background: var(--panel-2);
+      font-size: 13px;
+    }
+    .lesion-item:hover { border-color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 12px; }
+    .error-box {
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--red);
+      color: #fecaca;
+      padding: 10px;
+      border-radius: 6px;
+      margin-top: 10px;
+      display: none;
+      font-size: 13px;
+    }
+    .muted { color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="ruo-banner" id="ruoBanner">
+    <span>RESEARCH USE ONLY (RUO) — Prototype non certifié (hors usage clinique / SaMD / CE / FDA).</span>
+    <span class="status-pill" id="deployStatusPill">RESEARCH_PROTOTYPE_BLOCK_DEPLOY</span>
+  </div>
+
+  <div class="container">
+    <aside>
+      <div class="card">
+        <h1>DermaFusion RUO</h1>
+        <p class="muted" id="healthSummary">Vérification du moteur d'inférence local...</p>
+        <form id="analyzeForm">
+          <label for="imageInput">Image de la lésion (PNG/JPG/WEBP)</label>
+          <input id="imageInput" name="image" type="file" accept="image/*" required />
+
+          <label for="patientId">Identifiant Patient</label>
+          <input id="patientId" name="patient_id" type="text" value="PAT_001" pattern="[A-Za-z0-9._-]{1,64}" required />
+
+          <label for="lesionId">Identifiant Lésion</label>
+          <input id="lesionId" name="lesion_id" type="text" value="LES_A" pattern="[A-Za-z0-9._-]{1,64}" required />
+
+          <label for="diameterMm">Diamètre mesuré (mm, optionnel)</label>
+          <input id="diameterMm" name="diameter_mm" type="number" step="0.1" min="0" placeholder="ex. 6.5" />
+
+          <label for="anatomicalSite">Site anatomique (optionnel)</label>
+          <input id="anatomicalSite" name="anatomical_site" type="text" placeholder="ex. upper_back" />
+
+          <label for="notes">Notes de recherche (optionnel)</label>
+          <textarea id="notes" name="notes" rows="2" placeholder="Observations de suivi..."></textarea>
+
+          <div class="checkbox-row">
+            <input id="clinicalRedFlag" name="clinical_red_flag" type="checkbox" />
+            <label for="clinicalRedFlag" style="margin:0;">Drapeau rouge clinique (saignement / évolution rapide)</label>
+          </div>
+
+          <div class="btn-row">
+            <button type="submit" id="submitBtn">Analyser la visite (Tn)</button>
+          </div>
+          <div class="error-box" id="errorBox"></div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>Lésions suivies</h2>
+        <div id="lesionList" class="muted">Aucune lésion enregistrée.</div>
+      </div>
+    </aside>
+
+    <main>
+      <div class="card" id="emptyState">
+        <h2>Workbench Local Hors-Ligne</h2>
+        <p class="muted">Importe une image à gauche ou clique sur une lésion suivie pour inspecter l'évolution T0 vs T1, les alertes System 1 et les cas similaires CBR.</p>
+      </div>
+
+      <div id="resultView" style="display:none;">
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+            <div>
+              <h2>Triage System 1 &amp; Preflight</h2>
+              <span id="zoneBadge" class="zone-badge">-</span>
+            </div>
+            <div class="btn-row" style="margin-top:0;">
+              <button type="button" class="secondary" id="exportJsonBtn">Exporter JSON</button>
+              <button type="button" class="secondary" id="exportMdBtn">Exporter Markdown</button>
+            </div>
+          </div>
+          <p id="recommendedAction" style="margin-top:10px;"></p>
+          <div id="flagsContainer"></div>
+
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <div class="metric-label">Prob. Calibrée</div>
+              <div class="metric-val" id="calProbVal">-</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Delta Risque</div>
+              <div class="metric-val" id="deltaRiskVal">-</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Dérive Visuelle</div>
+              <div class="metric-val" id="driftVal">-</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Preflight Image</div>
+              <div class="metric-val" id="preflightVal">-</div>
+            </div>
+          </div>
+
+          <div class="drift-gauge-wrap">
+            <div class="muted">Jauge empirique de dérive DINOv2 (0.18 = p95 stable Queensland ; 0.35 = mismatch probable)</div>
+            <div class="drift-bar">
+              <div class="drift-marker" id="driftMarker" style="left:0%; display:none;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Comparaison Côte à Côte (Visite Précédente vs Courante)</h2>
+          <div class="compare-grid">
+            <div class="img-frame">
+              <div class="muted" id="priorCaption">Visite précédente : Aucune (Baseline T0)</div>
+              <img id="priorImg" alt="Aperçu visite précédente" style="display:none; margin-top:8px;" />
+            </div>
+            <div class="img-frame">
+              <div class="muted" id="currentCaption">Visite courante</div>
+              <img id="currentImg" alt="Aperçu visite courante" style="display:none; margin-top:8px;" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Trajectoire Longitudinale du Risque</h2>
+          <div id="timelineChart" class="muted">Sélectionne ou soumets une lésion pour afficher la courbe.</div>
+        </div>
+
+        <div class="card">
+          <h2>Cas de Référence Similaires (CBR Top-K)</h2>
+          <div id="cbrContainer" class="muted">Aucun index CBR chargé ou aucun embedding fourni.</div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    let lastReport = null;
+
+    function updateDriftGauge(drift) {
+      const marker = document.getElementById('driftMarker');
+      if (drift === null || drift === undefined || Number.isNaN(drift)) {
+        marker.style.display = 'none';
+        return;
+      }
+      const pct = Math.max(0, Math.min(100, (drift / 0.50) * 100));
+      marker.style.left = `${pct.toFixed(1)}%`;
+      marker.style.display = 'block';
+    }
+
+    async function loadHealth() {
+      const res = await fetch('/api/health');
+      const data = await res.json();
+      document.getElementById('deployStatusPill').textContent = data.model_deployment_status || 'RESEARCH_PROTOTYPE_BLOCK_DEPLOY';
+      const onnxState = data.onnx_loaded ? `ONNX: ${data.onnx_model_name}` : 'ONNX: hors-ligne (fail-safe)';
+      document.getElementById('healthSummary').textContent =
+        `${onnxState} | OOD: ${data.ood_loaded ? 'actif' : 'off'} | CBR: ${data.cbr_loaded ? 'actif' : 'off'}`;
+    }
+
+    async function loadLesions() {
+      const res = await fetch('/api/lesions');
+      const data = await res.json();
+      const el = document.getElementById('lesionList');
+      if (!data.lesions || data.lesions.length === 0) {
+        el.textContent = 'Aucune lésion enregistrée.';
+        return;
+      }
+      el.innerHTML = '';
+      for (const item of data.lesions) {
+        const div = document.createElement('div');
+        div.className = 'lesion-item';
+        div.innerHTML = `<strong>${item.patient_id} / ${item.lesion_id}</strong><br/>` +
+          `<span class="muted">Visites: ${item.visit_count} | Dernière T${item.latest_visit_index} | Prob: ${item.latest_calibrated_prob.toFixed(3)}</span>`;
+        div.onclick = () => {
+          document.getElementById('patientId').value = item.patient_id;
+          document.getElementById('lesionId').value = item.lesion_id;
+          loadTimeline(item.patient_id, item.lesion_id);
+        };
+        el.appendChild(div);
+      }
+    }
+
+    function renderSparkline(timeline) {
+      const container = document.getElementById('timelineChart');
+      if (!timeline || timeline.length === 0) {
+        container.textContent = 'Aucune visite enregistrée.';
+        return;
+      }
+      const w = 640, h = 140, pad = 28;
+      const n = timeline.length;
+      const points = timeline.map((v, idx) => {
+        const x = n === 1 ? w / 2 : pad + (idx / (n - 1)) * (w - 2 * pad);
+        const y = h - pad - Math.max(0, Math.min(1, v.calibrated_malignancy_prob)) * (h - 2 * pad);
+        return { x, y, v };
+      });
+      const poly = points.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+      const dots = points.map(p =>
+        `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="5" fill="#38bdf8">` +
+        `<title>T${p.v.visit_index}: prob=${p.v.calibrated_malignancy_prob.toFixed(3)} (${p.v.triage_zone})</title></circle>` +
+        `<text x="${p.x.toFixed(1)}" y="${(h - 6).toFixed(1)}" fill="#94a3b8" font-size="11" text-anchor="middle">T${p.v.visit_index}</text>`
+      ).join('');
+      container.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%; max-width:680px; background:#020617; border-radius:8px; border:1px solid #334155;">` +
+        `<line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="#334155" stroke-dasharray="4"/>` +
+        `<line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#334155"/>` +
+        `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${poly}" />` +
+        dots + `</svg>`;
+    }
+
+    async function loadTimeline(patientId, lesionId) {
+      const res = await fetch(`/api/lesions/${encodeURIComponent(patientId)}/${encodeURIComponent(lesionId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const tl = data.timeline || [];
+      if (tl.length === 0) return;
+      document.getElementById('emptyState').style.display = 'none';
+      document.getElementById('resultView').style.display = 'block';
+      const latest = tl[tl.length - 1];
+      const prior = tl.length > 1 ? tl[tl.length - 2] : null;
+
+      document.getElementById('zoneBadge').className = `zone-badge zone-${latest.triage_zone}`;
+      document.getElementById('zoneBadge').textContent = latest.triage_zone;
+      document.getElementById('recommendedAction').textContent = `Dernière visite T${latest.visit_index} pour ${patientId}/${lesionId}`;
+      document.getElementById('calProbVal').textContent = latest.calibrated_malignancy_prob.toFixed(3);
+      document.getElementById('deltaRiskVal').textContent = prior ? (latest.calibrated_malignancy_prob - prior.calibrated_malignancy_prob).toFixed(3) : 'T0';
+      document.getElementById('driftVal').textContent = '—';
+      updateDriftGauge(null);
+      document.getElementById('preflightVal').textContent = latest.preflight_passed ? 'PASS' : 'FAIL';
+
+      const flagsEl = document.getElementById('flagsContainer');
+      flagsEl.innerHTML = (latest.escalation_flags || []).map(f => `<span class="flag-pill">${f}</span>`).join('');
+
+      const priorImg = document.getElementById('priorImg');
+      const curImg = document.getElementById('currentImg');
+      if (prior) {
+        document.getElementById('priorCaption').textContent = `Précédente T${prior.visit_index} (prob=${prior.calibrated_malignancy_prob.toFixed(3)})`;
+        priorImg.src = `/api/visits/${prior.visit_id}/image`;
+        priorImg.style.display = 'inline-block';
+      } else {
+        document.getElementById('priorCaption').textContent = 'Visite précédente : Aucune (Baseline T0)';
+        priorImg.style.display = 'none';
+      }
+      document.getElementById('currentCaption').textContent = `Courante T${latest.visit_index} (prob=${latest.calibrated_malignancy_prob.toFixed(3)})`;
+      curImg.src = `/api/visits/${latest.visit_id}/image`;
+      curImg.style.display = 'inline-block';
+      document.getElementById('exportMdBtn').onclick = () => { window.location.href = `/api/visits/${latest.visit_id}/export.md`; };
+      renderSparkline(tl);
+    }
+
+    function renderReport(report) {
+      lastReport = report;
+      document.getElementById('emptyState').style.display = 'none';
+      document.getElementById('resultView').style.display = 'block';
+
+      const dec = report.decision;
+      const badge = document.getElementById('zoneBadge');
+      badge.className = `zone-badge zone-${dec.triage_zone}`;
+      badge.textContent = dec.triage_zone;
+      document.getElementById('recommendedAction').textContent = dec.summary_fr;
+
+      const flagsEl = document.getElementById('flagsContainer');
+      const allFlags = [...(dec.escalation_flags || []), ...(report.longitudinal.flags || [])];
+      flagsEl.innerHTML = allFlags.map(f => `<span class="flag-pill">${f}</span>`).join('');
+
+      document.getElementById('calProbVal').textContent = report.calibrated_malignancy_prob.toFixed(3);
+      document.getElementById('deltaRiskVal').textContent =
+        report.longitudinal.delta_risk !== null ? report.longitudinal.delta_risk.toFixed(3) : 'T0';
+      document.getElementById('driftVal').textContent =
+        report.longitudinal.visual_drift_cosine !== null ? report.longitudinal.visual_drift_cosine.toFixed(3) : 'N/A';
+      updateDriftGauge(report.longitudinal.visual_drift_cosine);
+      document.getElementById('preflightVal').textContent = report.preflight.passed ? 'PASS' : 'FAIL';
+
+      const priorImg = document.getElementById('priorImg');
+      const curImg = document.getElementById('currentImg');
+      if (report.longitudinal.has_prior && report.longitudinal.prior_visit_id) {
+        document.getElementById('priorCaption').textContent =
+          `Précédente T${report.longitudinal.prior_visit_index} (prob=${report.longitudinal.prior_calibrated_prob.toFixed(3)})`;
+        priorImg.src = `/api/visits/${report.longitudinal.prior_visit_id}/image`;
+        priorImg.style.display = 'inline-block';
+      } else {
+        document.getElementById('priorCaption').textContent = 'Visite précédente : Aucune (Baseline T0)';
+        priorImg.style.display = 'none';
+      }
+
+      if (report.visit_record) {
+        document.getElementById('currentCaption').textContent =
+          `Courante T${report.visit_record.visit_index} (prob=${report.calibrated_malignancy_prob.toFixed(3)})`;
+        curImg.src = `/api/visits/${report.visit_record.visit_id}/image`;
+        curImg.style.display = 'inline-block';
+        document.getElementById('exportMdBtn').onclick = () => {
+          window.location.href = `/api/visits/${report.visit_record.visit_id}/export.md`;
+        };
+      }
+
+      const cbrEl = document.getElementById('cbrContainer');
+      if (report.cbr_neighbors && report.cbr_neighbors.length > 0) {
+        const rows = report.cbr_neighbors.map(n => {
+          const lbl = n.binary_malignant === true ? 'Malin' : (n.binary_malignant === false ? 'Bénin' : 'Inconnu');
+          return `<tr><td>#${n.rank}</td><td>${n.isic_id}</td><td>${n.cosine_similarity.toFixed(3)}</td>` +
+            `<td>${lbl}</td><td>${n.fine_class}</td><td>${n.hospital_cluster}</td></tr>`;
+        }).join('');
+        cbrEl.innerHTML = `<table><thead><tr><th>Rang</th><th>ISIC ID</th><th>Sim.</th><th>Verdict</th><th>Classe</th><th>Hôpital</th></tr></thead><tbody>${rows}</tbody></table>`;
+      } else {
+        cbrEl.textContent = 'Aucun index CBR chargé ou aucun embedding fourni.';
+      }
+    }
+
+    document.getElementById('exportJsonBtn').onclick = () => {
+      if (!lastReport) return;
+      const blob = new Blob([JSON.stringify(lastReport, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${lastReport.case_id || 'dermafusion_report'}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+
+    document.getElementById('analyzeForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const errBox = document.getElementById('errorBox');
+      errBox.style.display = 'none';
+      const btn = document.getElementById('submitBtn');
+      btn.disabled = true;
+      try {
+        const formData = new FormData(ev.target);
+        formData.set('clinical_red_flag', document.getElementById('clinicalRedFlag').checked ? 'true' : 'false');
+        if (!formData.get('diameter_mm')) formData.delete('diameter_mm');
+        if (!formData.get('anatomical_site')) formData.delete('anatomical_site');
+
+        const res = await fetch('/api/analyze', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Échec de l'analyse");
+        }
+        renderReport(data);
+        await loadLesions();
+        const pid = document.getElementById('patientId').value;
+        const lid = document.getElementById('lesionId').value;
+        const tlRes = await fetch(`/api/lesions/${encodeURIComponent(pid)}/${encodeURIComponent(lid)}`);
+        if (tlRes.ok) {
+          const tlData = await tlRes.json();
+          renderSparkline(tlData.timeline);
+        }
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.style.display = 'block';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    loadHealth();
+    loadLesions();
+  </script>
+</body>
+</html>

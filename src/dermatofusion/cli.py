@@ -54,6 +54,8 @@ from dermatofusion.experiments import (
     save_inner_eval_report,
     verify_immutable_surface,
 )
+from dermatofusion.inference import InferenceEngine
+from dermatofusion.longitudinal import LesionHistoryStore
 from dermatofusion.phase1.probes import (
     run_phase1_probe_evaluation,
     save_phase1_probe_report,
@@ -692,6 +694,105 @@ def _cmd_record_experiment(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_predict(args: argparse.Namespace) -> int:
+    engine = InferenceEngine(
+        onnx_path=args.onnx,
+        ood_dir=args.ood_dir,
+        cbr_dir=args.cbr_dir,
+        history_db=None if args.no_save else args.history_db,
+        temperature=args.temperature,
+        bias=args.bias,
+    )
+    report = engine.analyze_image(
+        args.image,
+        patient_id=args.patient_id,
+        lesion_id=args.lesion_id,
+        diameter_mm=args.diameter_mm,
+        anatomical_site=args.anatomical_site,
+        clinical_red_flag=args.clinical_red_flag,
+        notes=args.notes,
+        top_k=args.top_k,
+        save_visit=not args.no_save,
+    )
+    rendered = (
+        report.to_markdown()
+        if args.format == "markdown"
+        else json.dumps(report.to_dict(), indent=2)
+    )
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered, encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    store = LesionHistoryStore(args.history_db)
+    if args.patient_id and args.lesion_id:
+        records = [
+            r.to_dict()
+            for r in store.get_lesion_timeline(args.patient_id, args.lesion_id)
+        ]
+        if args.format == "json":
+            print(json.dumps(records, indent=2))
+            return 0
+        if not records:
+            print(f"No visits recorded for {args.patient_id}/{args.lesion_id}.")
+            return 0
+        print(
+            f"Timeline for {args.patient_id}/{args.lesion_id} "
+            f"({len(records)} visit(s)):"
+        )
+        for rec in records:
+            print(
+                f"  T{rec['visit_index']} | {rec['recorded_at']} | "
+                f"prob={rec['calibrated_malignancy_prob']:.4f} | "
+                f"zone={rec['triage_zone']} | diam={rec['diameter_mm']}mm | "
+                f"flags={rec['escalation_flags']}"
+            )
+        return 0
+
+    lesions = store.list_lesions()
+    if args.format == "json":
+        print(json.dumps(lesions, indent=2))
+        return 0
+    if not lesions:
+        print("No lesions recorded in history database.")
+        return 0
+    print(f"Tracked lesions ({len(lesions)}):")
+    for item in lesions:
+        print(
+            f"  {item['patient_id']}/{item['lesion_id']} | "
+            f"visits={item['visit_count']} | latest=T{item['latest_visit_index']} | "
+            f"prob={item['latest_calibrated_prob']:.4f} | "
+            f"zone={item['latest_triage_zone']}"
+        )
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    try:
+        import uvicorn
+    except ImportError as exc:
+        raise RuntimeError(
+            "uvicorn and fastapi are required for 'dermatofusion serve'. "
+            "Install with: pip install -e '.[edge]'"
+        ) from exc
+
+    from dermatofusion.app import create_app
+
+    app = create_app(
+        onnx_path=args.onnx,
+        ood_dir=args.ood_dir,
+        cbr_dir=args.cbr_dir,
+        runtime_dir=args.runtime_dir,
+        temperature=args.temperature,
+        bias=args.bias,
+    )
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dermatofusion", description="DermaFusion CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1011,6 +1112,65 @@ def build_parser() -> argparse.ArgumentParser:
     p_re.add_argument("--max-stalls", type=int, default=3)
     p_re.add_argument("--max-external", type=int, default=3)
     p_re.set_defaults(func=_cmd_record_experiment)
+
+    p_pred = sub.add_parser(
+        "predict",
+        help="Run local RUO inference (preflight + ONNX + longitudinal + System 1).",
+    )
+    p_pred.add_argument("--image", type=Path, required=True)
+    p_pred.add_argument("--onnx", type=Path, default=None)
+    p_pred.add_argument("--ood-dir", type=Path, default=None)
+    p_pred.add_argument("--cbr-dir", type=Path, default=None)
+    p_pred.add_argument(
+        "--history-db",
+        type=Path,
+        default=Path("runtime_data/dermatofusion.sqlite"),
+    )
+    p_pred.add_argument("--patient-id", type=str, default=None)
+    p_pred.add_argument("--lesion-id", type=str, default=None)
+    p_pred.add_argument("--diameter-mm", type=float, default=None)
+    p_pred.add_argument("--anatomical-site", type=str, default=None)
+    p_pred.add_argument("--clinical-red-flag", action="store_true")
+    p_pred.add_argument("--notes", type=str, default="")
+    p_pred.add_argument("--temperature", type=float, default=1.719557)
+    p_pred.add_argument("--bias", type=float, default=-2.163619)
+    p_pred.add_argument("--top-k", type=int, default=5)
+    p_pred.add_argument("--no-save", action="store_true")
+    p_pred.add_argument("--format", choices=["json", "markdown"], default="json")
+    p_pred.add_argument("--output", type=Path, default=None)
+    p_pred.set_defaults(func=_cmd_predict)
+
+    p_hist = sub.add_parser(
+        "history",
+        help="Inspect tracked lesions or a patient/lesion longitudinal timeline.",
+    )
+    p_hist.add_argument(
+        "--history-db",
+        type=Path,
+        default=Path("runtime_data/dermatofusion.sqlite"),
+    )
+    p_hist.add_argument("--patient-id", type=str, default=None)
+    p_hist.add_argument("--lesion-id", type=str, default=None)
+    p_hist.add_argument("--format", choices=["table", "json"], default="table")
+    p_hist.set_defaults(func=_cmd_history)
+
+    p_srv = sub.add_parser(
+        "serve",
+        help="Launch the local offline-first FastAPI RUO web application.",
+    )
+    p_srv.add_argument("--host", type=str, default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8000)
+    p_srv.add_argument("--onnx", type=Path, default=None)
+    p_srv.add_argument("--ood-dir", type=Path, default=None)
+    p_srv.add_argument("--cbr-dir", type=Path, default=None)
+    p_srv.add_argument(
+        "--runtime-dir",
+        type=Path,
+        default=Path("runtime_data"),
+    )
+    p_srv.add_argument("--temperature", type=float, default=1.719557)
+    p_srv.add_argument("--bias", type=float, default=-2.163619)
+    p_srv.set_defaults(func=_cmd_serve)
     return parser
 
 
