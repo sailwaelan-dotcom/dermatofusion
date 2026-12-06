@@ -57,11 +57,16 @@ DermaFusion couples **4-level patient/lesion/pHash64/DINOv2 deduplication**, **D
 
 ---
 
-## Local Quickstart (Python 3.12)
+## Local Quickstart & Reproducibility (Python 3.12)
+
+**Reproducibility & RUO-Gated Weights (Hugging Face)**: `convnextv2_base_mskcc.onnx` (`MIT`), `fold_mskcc_ood`, `fold_mskcc_cbr`, `OSI_PERMISSIVE` metadata/predictions (`CC-0`/`CC-BY`), and official v2 JSON reports are hosted on **[SChaf09/dermafusion-v1-ruo](https://huggingface.co/SChaf09/dermafusion-v1-ruo)** behind a `gated: auto` RUO click-through agreement (`BLOCK_DEPLOY`). Verify checksums and reproduce the table & DeLong/Fitzpatrick audits from scratch:
 
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/Scripts/python.exe -e ".[dev,edge]"
+
+# Verify SHA-256 checksums, README table, DeLong p-values & Fitzpatrick audit
+.\.venv\Scripts\python.exe scripts/reproduce_table.py --hf-repo SChaf09/dermafusion-v1-ruo
 
 # Run local offline-first RUO workbench (127.0.0.1:8000; single-branch failsafe if no DINOv2 bank)
 .\.venv\Scripts\python.exe -m dermatofusion.cli serve --onnx path/to/convnextv2_base_mskcc.onnx --runtime-dir runtime_data

@@ -115,7 +115,7 @@ L'adaptateur `ColabBackend` (`src/dermatofusion/experiments/backends.py`) et l'o
 
 ## 8. Exécution locale post-Colab (ONNX + Workbench RUO)
 
-Une fois le fichier `convnextv2_base_*.onnx` rapatrié depuis Google Drive (par ex. via `gdrive readonly download <DRIVE_FILE_ID> --out <local_models_dir>/convnextv2_base_hiba.onnx` sans consommer de CU Colab), l'inférence locale s'exécute sur CPU :
+Une fois le fichier `convnextv2_base_*.onnx` rapatrié depuis Google Drive (par ex. via `gdrive readonly download <DRIVE_FILE_ID> --out <local_models_dir>/convnextv2_base_hiba.onnx` sans consommer de CU Colab) — ou pour un relecteur externe depuis le dépôt Hugging Face `gated: auto` RUO **`SChaf09/dermafusion-v1-ruo`** (`models/convnextv2_base_mskcc.onnx`, `models/fold_mskcc_ood`, `models/fold_mskcc_cbr`) après acceptation des conditions RUO — l'inférence locale s'exécute sur CPU :
 
 ```bash
 uv pip install --python .venv/Scripts/python.exe -e ".[dev,edge]"

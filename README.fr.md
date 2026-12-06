@@ -57,11 +57,16 @@ DermaFusion associe une **déduplication 4 niveaux**, l'**isolation de licences 
 
 ---
 
-## Démarrage Local (Python 3.12)
+## Démarrage Local & Reproductibilité (Python 3.12)
+
+**Reproductibilité & Poids RUO (Hugging Face)** : `convnextv2_base_mskcc.onnx` (`MIT`), `fold_mskcc_ood`, `fold_mskcc_cbr`, les métadonnées/prédictions `OSI_PERMISSIVE` (`CC-0`/`CC-BY`) et les rapports JSON v2 officiels sont publiés sur **[SChaf09/dermafusion-v1-ruo](https://huggingface.co/SChaf09/dermafusion-v1-ruo)** derrière un portail `gated: auto` RUO (`BLOCK_DEPLOY`). Vérifiez les empreintes SHA-256 et recalculez le tableau, les tests de DeLong et l'audit Fitzpatrick de zéro :
 
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/Scripts/python.exe -e ".[dev,edge]"
+
+# Vérifier les empreintes SHA-256, le tableau README, DeLong & Fitzpatrick
+.\.venv\Scripts\python.exe scripts/reproduce_table.py --hf-repo SChaf09/dermafusion-v1-ruo
 
 # Lancer l'interface locale hors-ligne (127.0.0.1:8000 ; repli mono-branche sans banque DINOv2)
 .\.venv\Scripts\python.exe -m dermatofusion.cli serve --onnx path/to/convnextv2_base_mskcc.onnx --runtime-dir runtime_data

@@ -16,6 +16,7 @@ build/
 /reports/
 /bundles/
 /runtime_data/
+/models/
 *.parquet
 *.tar
 *.tar.gz
