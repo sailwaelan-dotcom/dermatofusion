@@ -647,6 +647,10 @@ def test_phase2_fusion_logit_mean_multi_vit_and_fused_oof_thresholds(tmp_path: P
             "5",
             "--min-site-target-sensitivity",
             "0.97",
+            "--ledger",
+            str(tmp_path / "ledger_p2.jsonl"),
+            "--hitl-approved-by",
+            "pytest_human_reviewer",
             "--output-dir",
             str(out_dir),
         ]

@@ -140,6 +140,7 @@ dermatofusion run-phase1-probes \
 - `--n-bootstrap` *(int, défaut `500`)*, `--inner-folds` *(int, défaut `3`)*, `--cbr-top-k` *(int, défaut `5`)*.
 - `--save-artifacts / --no-save-artifacts` *(défaut `True`)* : sauvegarde prédictions Parquet + dossiers OOD/CBR par fold.
 - `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
+- `--ledger` *(Path, défaut `experiments/ledger.jsonl`)*, `--hitl-approved-by` *(str, défaut `None`)*, `--run-id` *(str, défaut `None`)*, `--surface-manifest` *(Path, défaut `configs/experiments/immutable_surface.json`)* : **verrou holdout contraignant** — si le manifest touche `mskcc`, `hiba` ou `sydney_rpa`, exige une surface SHA-256 intacte, un identifiant humain `--hitl-approved-by` non automatisé et un quota global `<= 3` sur `experiments/*.jsonl`, puis journalise automatiquement l'exécution dans `--ledger`.
 
 ---
 
@@ -213,6 +214,7 @@ dermatofusion eval-phase2-fusion \
 - `--onnx-report` *(Path, défaut `None`)*, `--cnn-weight` *(float, défaut `0.5`)*, `--policy` *(Path, défaut `configs/gates/policy_gates.yaml`)*.
 - `--fusion-mode` (`prob_mean` | `logit_mean`, défaut `prob_mean`), `--threshold-mode` (`branch_min` | `fused_oof_min_site`, défaut `branch_min`).
 - `--exclude-tbp-sites` *(str..., défaut `vienna_queensland_milk`)*, `--min-site-positives` *(int, défaut `20`)*, `--min-site-target-sensitivity` *(float, défaut `0.97`)*, `--calibrate-prior-bias / --no-calibrate-prior-bias` *(défaut `False`)*.
+- `--ledger` *(Path, défaut `experiments/ledger.jsonl`)*, `--hitl-approved-by` *(str, défaut `None`)*, `--run-id` *(str, défaut `None`)*, `--surface-manifest` *(Path, défaut `configs/experiments/immutable_surface.json`)* : même verrou holdout contraignant sur `mskcc`/`hiba`/`sydney_rpa` avec plafond dur global `<= 3`.
 
 ---
 

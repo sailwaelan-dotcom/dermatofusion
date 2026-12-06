@@ -1,9 +1,20 @@
 """Antigravity run_workflow orchestrator for the DermaFusion Phase 3 ML-Agentic Loop."""
+# ruff: noqa: F821 - Antigravity run_workflow injects phase, log, and agent at runtime.
 
 from __future__ import annotations
 
-import json
-import subprocess
+from pathlib import Path
+
+from dermatofusion.experiments import (
+    CampaignOrchestrator,
+    ColabBackend,
+    CriticVerdict,
+    DryRunBackend,
+    ImplementationOutcome,
+    InnerEvalSummary,
+    ObjectiveDecision,
+    ProposedHypothesis,
+)
 
 HYPOTHESIS_SCHEMA = {
     "type": "object",
@@ -14,8 +25,14 @@ HYPOTHESIS_SCHEMA = {
         "target_metric": {"type": "string"},
         "expected_effect": {"type": "string"},
         "tier": {"type": "string", "enum": ["tier1_cpu", "tier2_gpu"]},
-        "strategy": {"type": "string"},
-        "cli_args": {"type": "array", "items": {"type": "string"}},
+        "strategy": {
+            "type": "string",
+            "enum": ["oof_logistic_stack", "oof_logit_mean", "fixed_weights"],
+        },
+        "branch_weights": {"type": "array", "items": {"type": "number"}},
+        "tbp_calibration_weight": {"type": "number"},
+        "calibrate_prior_bias": {"type": "boolean"},
+        "target_sensitivity": {"type": "number"},
     },
     "required": [
         "run_id",
@@ -62,25 +79,24 @@ CRITIC_SCHEMA = {
 }
 
 
-def _run_local_check(cmd: list[str]) -> str:
-    return subprocess.check_output(cmd, text=True).strip()
-
-
-async def run_campaign(max_cycles: int = 5) -> dict[str, object]:
-    """Execute up to max_cycles Tier-1 CPU iterations with HITL escalation gates."""
+async def run_campaign(
+    max_cycles: int = 5,
+    dry_run: bool = False,
+) -> dict[str, object]:
+    """Execute up to max_cycles Tier-1 CPU iterations via CampaignOrchestrator."""
     phase("Pre-flight Integrity & Quota Check")
-    surface_out = _run_local_check(["python", "scripts/verify_immutable_surface.py"])
-    log(surface_out)
-    status_raw = _run_local_check(["python", "-m", "dermatofusion.cli", "ledger-status"])
-    status = json.loads(status_raw)
-    log(f"Initial campaign status: {status}")
+    backend = DryRunBackend() if dry_run else ColabBackend()
+    orchestrator = CampaignOrchestrator(
+        backend=backend,
+        ledger_path=Path("experiments/ledger.jsonl"),
+        surface_manifest=Path("configs/experiments/immutable_surface.json"),
+        work_dir=Path("outputs/campaign_work"),
+        root=Path("."),
+    )
 
-    if status.get("circuit_breaker_tripped"):
-        return {"halted": True, "reason": status.get("circuit_breaker_reason")}
-
-    for cycle in range(1, max_cycles + 1):
-        phase(f"Cycle {cycle}/{max_cycles}")
-        hyp = await agent(
+    async def _propose(context: dict[str, object]) -> ProposedHypothesis:
+        phase(f"Cycle {context['cycle_index']}/{max_cycles} - Diagnostician")
+        raw = await agent(
             prompt=(
                 "You are the DermaFusion Diagnostician. Read experiments/ledger.jsonl "
                 "and current reports, verify zero outer test leakage, and propose ONE "
@@ -90,18 +106,15 @@ async def run_campaign(max_cycles: int = 5) -> dict[str, object]:
             schema=HYPOTHESIS_SCHEMA,
             role="Diagnostician",
         )
-        log(f"Hypothesis {hyp['run_id']}: {hyp['title']} ({hyp['tier']})")
+        hyp = ProposedHypothesis.model_validate(raw)
+        log(f"Hypothesis {hyp.run_id}: {hyp.title} ({hyp.tier}, {hyp.strategy})")
+        return hyp
 
-        if hyp["tier"] == "tier2_gpu":
-            return {
-                "halted": True,
-                "hitl_required": "tier2_gpu",
-                "hypothesis": hyp,
-            }
-
-        impl = await agent(
+    async def _implement(hyp: ProposedHypothesis) -> ImplementationOutcome:
+        phase(f"Implementer - {hyp.run_id}")
+        raw = await agent(
             prompt=(
-                f"You are the Implementer. Implement hypothesis '{hyp['title']}' in an "
+                f"You are the Implementer. Implement hypothesis '{hyp.title}' in an "
                 "isolated worktree without touching any file in configs/experiments/"
                 "immutable_surface.json. Run ruff, mypy, bandit, verify_docs_sync, "
                 "verify_immutable_surface, and pytest (never heavy ML locally)."
@@ -110,26 +123,34 @@ async def run_campaign(max_cycles: int = 5) -> dict[str, object]:
             role="Implementer",
             workspace="share",
         )
-        if not impl["ci_passed"]:
-            log(f"Cycle {cycle} aborted: local CI failed ({impl['summary']}).")
-            continue
+        return ImplementationOutcome.model_validate(raw)
 
-        critic = await agent(
+    async def _critic(
+        hyp: ProposedHypothesis,
+        impl: ImplementationOutcome,
+        summary: InnerEvalSummary,
+        decision: ObjectiveDecision,
+    ) -> CriticVerdict:
+        phase(f"Adversarial Critic - {hyp.run_id}")
+        raw = await agent(
             prompt=(
-                f"You are the independent Adversarial Critic. Audit hypothesis {hyp}, "
-                f"modified_paths={impl['modified_paths']}, and verify anti-leakage, "
-                "commercial_osi license purity, and Simpson's Paradox safety."
+                f"You are the independent Adversarial Critic. Audit hypothesis "
+                f"{hyp.model_dump()}, modified_paths={impl.modified_paths}, "
+                f"inner_eval={summary.model_dump()}, objective_decision="
+                f"{decision.model_dump()}, and verify anti-leakage, commercial_osi "
+                "license purity, and Simpson's Paradox safety."
             ),
             schema=CRITIC_SCHEMA,
             role="Adversarial Critic",
         )
-        log(f"Critic verdict: {critic['recommendation']} - {critic['notes']}")
-        if critic["recommendation"] == "PROPOSE_PROMOTION":
-            return {
-                "halted": True,
-                "hitl_required": "external_promotion",
-                "hypothesis": hyp,
-                "critic": critic,
-            }
+        verdict = CriticVerdict.model_validate(raw)
+        log(f"Critic verdict: {verdict.recommendation} - {verdict.notes}")
+        return verdict
 
-    return {"halted": False, "cycles_completed": max_cycles}
+    result = await orchestrator.run(
+        propose_fn=_propose,
+        implement_fn=_implement,
+        critic_fn=_critic,
+        max_cycles=max_cycles,
+    )
+    return result.model_dump()

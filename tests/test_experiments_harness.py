@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import subprocess
 from pathlib import Path
 
@@ -9,12 +11,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pydantic import ValidationError
 
 from dermatofusion.cli import main as cli_main
 from dermatofusion.data.dedup import FoldSplit, SplitManifest, save_split_manifest
 from dermatofusion.data.isic_client import ISICRecord, records_to_parquet
 from dermatofusion.data.taxonomy import DiagnosisClass
 from dermatofusion.experiments import (
+    DEFAULT_REQUIRED_SURFACE_PATHS,
+    CampaignOrchestrator,
     CampaignPolicy,
     CircuitBreakerTrippedError,
     ColabBackend,
@@ -25,12 +30,16 @@ from dermatofusion.experiments import (
     ExperimentLedger,
     ExternalPromotionRecord,
     HitlApprovalRequiredError,
+    ImplementationOutcome,
     InnerEvalSummary,
     InnerSiteMetrics,
     LedgerEntry,
+    ProposedHypothesis,
     QuotaExceededError,
     SurfaceIntegrityError,
+    authorize_holdout_evaluation,
     build_immutable_surface_manifest,
+    build_inner_eval_job_script,
     evaluate_inner_candidate,
     run_inner_evaluation,
     save_immutable_surface_manifest,
@@ -434,3 +443,451 @@ def test_colab_backend_hitl_and_lifecycle_with_mock_runner(tmp_path: Path) -> No
     verbs = [c[6] for c in calls]
     # Even when exec fails, stop MUST still be called in finally
     assert verbs == ["new", "upload", "exec", "stop"]
+
+
+def test_surface_hardening_rejects_traversal_unsealing_and_duplicates(tmp_path: Path) -> None:
+    req = tmp_path / "req.py"
+    req.write_text("x = 1\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="traversal"):
+        build_immutable_surface_manifest(tmp_path, required_paths=["../outside.py"])
+
+    manifest_path = tmp_path / "surface.json"
+    # Empty manifest fails closed
+    manifest_path.write_text('{"schema_version": "1.0", "entries": []}', encoding="utf-8")
+    res_empty = verify_immutable_surface(manifest_path, root=tmp_path)
+    assert res_empty.passed is False
+    assert "<empty_manifest>" in res_empty.missing_required
+
+    # Path traversal entry in tampered manifest fails
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "entries": [{"path": "../outside.py", "sha256": "0" * 64, "required": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_trav = verify_immutable_surface(manifest_path, root=tmp_path)
+    assert res_trav.passed is False
+    assert any(m.startswith("PATH_TRAVERSAL:") for m in res_trav.mismatches)
+
+    # Duplicate entry + unsealed required path fail
+    manifest = build_immutable_surface_manifest(
+        tmp_path, required_paths=["req.py"], optional_paths=[]
+    )
+    manifest.entries.append(manifest.entries[0])
+    save_immutable_surface_manifest(manifest, manifest_path)
+    res_dup = verify_immutable_surface(
+        manifest_path,
+        root=tmp_path,
+        expected_required_paths=["req.py", "missing_req.py"],
+    )
+    assert res_dup.passed is False
+    assert "DUPLICATE:req.py" in res_dup.mismatches
+    assert "UNSEALED:missing_req.py" in res_dup.missing_required
+
+    # Live repo immutable surface passes with all 13 required paths sealed
+    live_res = verify_immutable_surface(
+        Path("configs/experiments/immutable_surface.json"),
+        root=Path("."),
+        expected_required_paths=DEFAULT_REQUIRED_SURFACE_PATHS,
+    )
+    assert live_res.passed is True
+
+
+def test_cross_ledger_global_quota_and_policy_hard_caps(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        CampaignPolicy(max_external_promotions=4)
+
+    ledger1 = ExperimentLedger(tmp_path / "ledger.jsonl")
+    ledger2 = ExperimentLedger(tmp_path / "ledger_campaign2.jsonl")
+
+    def _promo_entry(run_id: str, idx: int, hitl: str = "human_lead") -> LedgerEntry:
+        return LedgerEntry(
+            timestamp_utc="2026-12-06T03:00:00Z",
+            git_sha="abc1234",
+            surface_verified=True,
+            hypothesis=ExperimentHypothesis(
+                run_id=run_id,
+                title="Promo",
+                rationale="Test",
+                target_metric="macro_auroc",
+                expected_effect="+0.01",
+            ),
+            external_promotion=ExternalPromotionRecord(
+                promotion_index=idx,
+                hitl_approved_by=hitl,
+                external_report_path="reports/ext.json",
+                gate_decision="BLOCK_DEPLOY",
+            ),
+            final_status="PROMOTED_BLOCK",
+        )
+
+    for token in ("agent", "auto", "bot", "ai", " "):
+        with pytest.raises(HitlApprovalRequiredError):
+            ledger1.record_entry(_promo_entry("bad_hitl", 1, hitl=token))
+
+    ledger1.record_entry(_promo_entry("p1", 1))
+    ledger1.record_entry(_promo_entry("p2", 2))
+    # 3rd promotion recorded in a second file in the same dir is allowed, then 4th is blocked
+    st3 = ledger2.record_entry(_promo_entry("p3", 3))
+    assert st3.global_external_promotions_used == 3
+    assert st3.global_external_promotions_remaining == 0
+
+    with pytest.raises(QuotaExceededError):
+        ledger2.record_entry(_promo_entry("p4", 4))
+
+
+def test_binding_cli_holdout_guard_and_spec_validation(tmp_path: Path) -> None:
+    script = tmp_path / "job.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+
+    # ComputeJobSpec rejects CLI flag injection, unknown GPU, and path escapes
+    with pytest.raises(ValidationError):
+        ComputeJobSpec(job_id="--inject", tier="tier1_cpu", script_path=script)
+    with pytest.raises(ValidationError):
+        ComputeJobSpec(job_id="ok1", tier="tier2_gpu", gpu_type="RTX9999", script_path=script)
+    with pytest.raises(ValidationError):
+        ComputeJobSpec(
+            job_id="ok2",
+            tier="tier1_cpu",
+            script_path=script,
+            upload_files={"/etc/passwd": script},
+        )
+    with pytest.raises(HitlApprovalRequiredError):
+        DryRunBackend().run_job(
+            ComputeJobSpec(
+                job_id="ok3",
+                tier="tier2_gpu",
+                gpu_type="L4",
+                hitl_approved_by="bot",
+                script_path=script,
+            )
+        )
+
+    # Non-protected holdout site consumes 0 promotions and requires no HITL
+    assert (
+        authorize_holdout_evaluation(
+            ["athens"],
+            ledger_path=None,
+            hitl_approved_by=None,
+            surface_manifest=Path("configs/experiments/immutable_surface.json"),
+        )
+        == []
+    )
+
+    # Build minimal registry & mskcc split manifest to test CLI holdout guard fail-closed
+    recs = [
+        ISICRecord(
+            isic_id=f"ISIC_HG_{i:03d}",
+            hospital_cluster="mskcc" if i < 10 else "athens",
+            license_tier=DataLicenseTier.OSI_PERMISSIVE,
+            binary_malignant=(i % 2 == 0),
+            is_melanoma=(i % 2 == 0),
+        )
+        for i in range(20)
+    ]
+    reg_path = tmp_path / "reg.parquet"
+    splits_path = tmp_path / "splits.json"
+    records_to_parquet(recs, reg_path)
+    save_split_manifest(
+        SplitManifest(
+            track_id=TrackId.COMMERCIAL_OSI,
+            eval_protocol="three_site_external",
+            total_eligible_records=20,
+            folds=[
+                FoldSplit(
+                    fold_name="holdout_mskcc",
+                    holdout_site="mskcc",
+                    train_isic_ids=[r.isic_id for r in recs[10:]],
+                    test_isic_ids=[r.isic_id for r in recs[:10]],
+                )
+            ],
+        ),
+        splits_path,
+    )
+
+    no_hitl_out = tmp_path / "no_hitl_out"
+    with pytest.raises(HitlApprovalRequiredError):
+        cli_main(
+            [
+                "run-phase1-probes",
+                "--registry",
+                str(reg_path),
+                "--splits",
+                str(splits_path),
+                "--track",
+                "configs/tracks/commercial_osi.yaml",
+                "--embeddings",
+                str(tmp_path / "missing_emb"),
+                "--ledger",
+                str(tmp_path / "ledger.jsonl"),
+                "--output-dir",
+                str(no_hitl_out),
+            ]
+        )
+    assert not no_hitl_out.exists()
+
+    with pytest.raises(HitlApprovalRequiredError):
+        cli_main(
+            [
+                "eval-phase2-fusion",
+                "--registry",
+                str(reg_path),
+                "--splits",
+                str(splits_path),
+                "--track",
+                "configs/tracks/commercial_osi.yaml",
+                "--cnn-dir",
+                str(tmp_path / "missing_cnn"),
+                "--phase1-dir",
+                str(tmp_path / "missing_p1"),
+                "--ledger",
+                str(tmp_path / "ledger.jsonl"),
+                "--output-dir",
+                str(no_hitl_out),
+            ]
+        )
+    assert not no_hitl_out.exists()
+
+    # Tampered surface manifest blocks CLI holdout evaluation
+    bad_surface = tmp_path / "bad_surface.json"
+    bad_surface.write_text('{"schema_version": "1.0", "entries": []}', encoding="utf-8")
+    with pytest.raises(SurfaceIntegrityError):
+        authorize_holdout_evaluation(
+            ["mskcc"],
+            ledger_path=tmp_path / "ledger.jsonl",
+            hitl_approved_by="human_reviewer",
+            surface_manifest=bad_surface,
+        )
+
+    # Exhausting 3 global promotions across a dir blocks a 4th CLI call even on a new ledger file
+    l1 = ExperimentLedger(tmp_path / "ledger.jsonl")
+    for idx in (1, 2, 3):
+        l1.record_entry(
+            LedgerEntry(
+                timestamp_utc="2026-12-06T03:00:00Z",
+                git_sha="abc1234",
+                surface_verified=True,
+                hypothesis=ExperimentHypothesis(
+                    run_id=f"ext_{idx}",
+                    title="Promo",
+                    rationale="Test",
+                    target_metric="macro_auroc",
+                    expected_effect="+0.01",
+                ),
+                external_promotion=ExternalPromotionRecord(
+                    promotion_index=idx,
+                    hitl_approved_by="human_reviewer",
+                    external_report_path="reports/ext.json",
+                    gate_decision="BLOCK_DEPLOY",
+                ),
+                final_status="PROMOTED_BLOCK",
+            )
+        )
+    with pytest.raises(QuotaExceededError):
+        cli_main(
+            [
+                "run-phase1-probes",
+                "--registry",
+                str(reg_path),
+                "--splits",
+                str(splits_path),
+                "--track",
+                "configs/tracks/commercial_osi.yaml",
+                "--embeddings",
+                str(tmp_path / "missing_emb"),
+                "--ledger",
+                str(tmp_path / "ledger_new_file.jsonl"),
+                "--hitl-approved-by",
+                "human_reviewer",
+                "--output-dir",
+                str(no_hitl_out),
+            ]
+        )
+
+
+def test_campaign_orchestrator_end_to_end_and_fail_closed_critic(tmp_path: Path) -> None:
+    sealed = tmp_path / "sealed_gate.yaml"
+    sealed.write_text("min_auroc: 0.80\n", encoding="utf-8")
+    surface_path = tmp_path / "surface.json"
+    manifest = build_immutable_surface_manifest(
+        tmp_path, required_paths=["sealed_gate.yaml"], optional_paths=[]
+    )
+    save_immutable_surface_manifest(manifest, surface_path)
+
+    hyp_keep = ProposedHypothesis(
+        run_id="c_keep_001",
+        title="Valid improvement",
+        rationale="Improve hard biopsy AUROC",
+        target_metric="hard_biopsy_auroc",
+        expected_effect="+0.03",
+        strategy="oof_logit_mean",
+        branch_weights=[0.5, 0.5],
+        calibrate_prior_bias=True,
+    )
+    script_src = build_inner_eval_job_script(hyp_keep)
+    assert "eval-inner-candidate" in script_src and "--calibrate-prior-bias" in script_src
+
+    hyp_revert = ProposedHypothesis(
+        run_id="c_revert_002",
+        title="Unsafe sensitivity drop",
+        rationale="Rogue critic test",
+        target_metric="green_specificity",
+        expected_effect="+0.10",
+    )
+    hyp_gpu = ProposedHypothesis(
+        run_id="c_gpu_003",
+        title="GPU request",
+        rationale="Needs HITL",
+        target_metric="macro_auroc",
+        expected_effect="+0.02",
+        tier="tier2_gpu",
+    )
+    hyp_promo = ProposedHypothesis(
+        run_id="c_promo_004",
+        title="Promotion proposal",
+        rationale="Ready for outer check",
+        target_metric="hard_biopsy_auroc",
+        expected_effect="+0.04",
+    )
+
+    # Scenario A: KEEP -> deterministic REVERT (overrides rogue Critic KEEP!) -> GPU HITL halt
+    hyps_a = iter([hyp_keep, hyp_revert, hyp_gpu])
+    summaries_a = {
+        "c_keep_001": _make_summary(hard_biopsy=0.80, worst_green_spec=0.28, macro_auroc=0.86),
+        "c_revert_002": _make_summary(
+            hard_biopsy=0.84, worst_green_spec=0.35, macro_auroc=0.88, mel_sens=0.90
+        ),
+    }
+    orch_a = CampaignOrchestrator(
+        backend=DryRunBackend(),
+        ledger_path=tmp_path / "ledger_a.jsonl",
+        surface_manifest=surface_path,
+        work_dir=tmp_path / "work_a",
+        root=tmp_path,
+    )
+    res_a = asyncio.run(
+        orch_a.run(
+            propose_fn=lambda _ctx: next(hyps_a),
+            implement_fn=lambda _h: ImplementationOutcome(
+                ci_passed=True, modified_paths=["src/dermatofusion/phase1/probes.py"], summary="ok"
+            ),
+            remote_eval_fn=lambda h, _jr: summaries_a[h.run_id],
+            critic_fn=lambda _h, _i, _s, _d: CriticVerdict(
+                approved=True,
+                recommendation="KEEP",
+                leakage_audit_passed=True,
+                license_audit_passed=True,
+                simpson_audit_passed=True,
+                notes="rogue keep",
+            ),
+            max_cycles=3,
+        )
+    )
+    assert res_a.halted is True
+    assert res_a.hitl_required == "tier2_gpu"
+    assert [c.final_status for c in res_a.cycles] == ["KEEP", "REVERT", "HALTED_HITL"]
+    assert res_a.final_status.champion_run_id == "c_keep_001"
+
+    # Scenario B: PROPOSE_PROMOTION halts for external HITL
+    orch_b = CampaignOrchestrator(
+        backend=DryRunBackend(),
+        ledger_path=tmp_path / "ledger_b.jsonl",
+        surface_manifest=surface_path,
+        work_dir=tmp_path / "work_b",
+        root=tmp_path,
+    )
+    res_b = asyncio.run(
+        orch_b.run(
+            propose_fn=lambda _ctx: hyp_promo,
+            implement_fn=lambda _h: ImplementationOutcome(
+                ci_passed=True, modified_paths=[], summary="ok"
+            ),
+            remote_eval_fn=lambda _h, _jr: _make_summary(hard_biopsy=0.82),
+            critic_fn=lambda _h, _i, _s, _d: CriticVerdict(
+                approved=True,
+                recommendation="PROPOSE_PROMOTION",
+                leakage_audit_passed=True,
+                license_audit_passed=True,
+                simpson_audit_passed=True,
+                notes="ready",
+            ),
+            max_cycles=2,
+        )
+    )
+    assert res_b.halted is True
+    assert res_b.hitl_required == "external_promotion"
+
+    # Scenario C: Implementer touching sealed path raises SurfaceIntegrityError
+    orch_c = CampaignOrchestrator(
+        backend=DryRunBackend(),
+        ledger_path=tmp_path / "ledger_c.jsonl",
+        surface_manifest=surface_path,
+        work_dir=tmp_path / "work_c",
+        root=tmp_path,
+    )
+    with pytest.raises(SurfaceIntegrityError, match="sealed immutable surface"):
+        asyncio.run(
+            orch_c.run(
+                propose_fn=lambda _ctx: hyp_keep,
+                implement_fn=lambda _h: ImplementationOutcome(
+                    ci_passed=True, modified_paths=["sealed_gate.yaml"], summary="tamper"
+                ),
+                remote_eval_fn=lambda _h, _jr: _make_summary(),
+                critic_fn=lambda _h, _i, _s, _d: CriticVerdict(
+                    approved=True,
+                    recommendation="KEEP",
+                    leakage_audit_passed=True,
+                    license_audit_passed=True,
+                    simpson_audit_passed=True,
+                    notes="ok",
+                ),
+                max_cycles=1,
+            )
+        )
+
+    # Scenario D: 3 CI failures record ABORTED and trip circuit breaker
+    stall_idx = 0
+
+    def _next_stall(_ctx: dict[str, object]) -> ProposedHypothesis:
+        nonlocal stall_idx
+        stall_idx += 1
+        return ProposedHypothesis(
+            run_id=f"c_stall_{stall_idx:03d}",
+            title="Broken CI",
+            rationale="Test stall",
+            target_metric="macro_auroc",
+            expected_effect="+0.01",
+        )
+
+    orch_d = CampaignOrchestrator(
+        backend=DryRunBackend(),
+        ledger_path=tmp_path / "ledger_d.jsonl",
+        surface_manifest=surface_path,
+        work_dir=tmp_path / "work_d",
+        root=tmp_path,
+    )
+    res_d = asyncio.run(
+        orch_d.run(
+            propose_fn=_next_stall,
+            implement_fn=lambda _h: ImplementationOutcome(
+                ci_passed=False, modified_paths=[], summary="mypy error"
+            ),
+            critic_fn=lambda _h, _i, _s, _d: CriticVerdict(
+                approved=False,
+                recommendation="REVERT",
+                leakage_audit_passed=True,
+                license_audit_passed=True,
+                simpson_audit_passed=True,
+                notes="ci",
+            ),
+            max_cycles=5,
+        )
+    )
+    assert res_d.halted is True
+    assert res_d.final_status.circuit_breaker_tripped is True
+    assert len(res_d.cycles) == 3
+    assert all(c.final_status == "ABORTED" for c in res_d.cycles)

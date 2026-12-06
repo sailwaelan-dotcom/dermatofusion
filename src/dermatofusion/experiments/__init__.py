@@ -7,9 +7,21 @@ from dermatofusion.experiments.backends import (
     ComputeJobSpec,
     DryRunBackend,
 )
+from dermatofusion.experiments.campaign import (
+    CampaignCycleResult,
+    CampaignOrchestrator,
+    CampaignRunResult,
+    ImplementationOutcome,
+    ProposedHypothesis,
+    build_inner_eval_job_script,
+)
 from dermatofusion.experiments.inner_eval import evaluate_inner_candidate as run_inner_evaluation
 from dermatofusion.experiments.inner_eval import save_inner_eval_report
 from dermatofusion.experiments.ledger import (
+    MAX_CONSECUTIVE_STALLS_HARD_CAP,
+    MAX_EXTERNAL_PROMOTIONS_HARD_CAP,
+    MAX_TIER1_ITERATIONS_HARD_CAP,
+    PROTECTED_EXTERNAL_HOLDOUT_SITES,
     CampaignPolicy,
     CampaignStatus,
     CircuitBreakerTrippedError,
@@ -21,6 +33,10 @@ from dermatofusion.experiments.ledger import (
     LedgerEntry,
     QuotaExceededError,
     SurfaceIntegrityError,
+    authorize_holdout_evaluation,
+    collect_directory_ledger_entries,
+    record_holdout_evaluation,
+    validate_hitl_approver,
 )
 from dermatofusion.experiments.objective import (
     InnerEvalSummary,
@@ -43,7 +59,10 @@ from dermatofusion.experiments.surface import (
 )
 
 __all__ = [
+    "CampaignCycleResult",
+    "CampaignOrchestrator",
     "CampaignPolicy",
+    "CampaignRunResult",
     "CampaignStatus",
     "CircuitBreakerTrippedError",
     "ColabBackend",
@@ -59,21 +78,32 @@ __all__ = [
     "ExternalPromotionRecord",
     "HitlApprovalRequiredError",
     "ImmutableSurfaceManifest",
+    "ImplementationOutcome",
     "InnerEvalSummary",
     "InnerObjectiveConfig",
     "InnerSiteMetrics",
     "LedgerEntry",
+    "MAX_CONSECUTIVE_STALLS_HARD_CAP",
+    "MAX_EXTERNAL_PROMOTIONS_HARD_CAP",
+    "MAX_TIER1_ITERATIONS_HARD_CAP",
     "ObjectiveDecision",
+    "PROTECTED_EXTERNAL_HOLDOUT_SITES",
+    "ProposedHypothesis",
     "QuotaExceededError",
     "SurfaceEntry",
     "SurfaceIntegrityError",
     "SurfaceVerificationResult",
+    "authorize_holdout_evaluation",
     "build_immutable_surface_manifest",
+    "build_inner_eval_job_script",
+    "collect_directory_ledger_entries",
     "compute_inner_score",
     "evaluate_inner_candidate",
+    "record_holdout_evaluation",
     "run_inner_evaluation",
     "save_immutable_surface_manifest",
     "save_inner_eval_report",
     "sha256_file",
+    "validate_hitl_approver",
     "verify_immutable_surface",
 ]

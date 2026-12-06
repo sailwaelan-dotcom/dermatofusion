@@ -17,6 +17,16 @@
       "required": true
     },
     {
+      "path": "configs/tracks/commercial_plus.yaml",
+      "sha256": "a64952c901774cd89ff6dca78565e847b24409ca125ca6f98785b8c1f35c4a32",
+      "required": true
+    },
+    {
+      "path": "configs/tracks/research_sota.yaml",
+      "sha256": "60c7ad75fdd966ef9ab8608c8df512cbd07849f375d26f735990b8756bddb241",
+      "required": true
+    },
+    {
       "path": "src/dermatofusion/eval/metrics.py",
       "sha256": "8622a4761cf8b12afb55b820b0b55414f775d17909adbba3b2e5d1712dd9a3a8",
       "required": true
@@ -37,8 +47,43 @@
       "required": true
     },
     {
+      "path": "src/dermatofusion/inference/preflight.py",
+      "sha256": "fd84183832bbb0714f327a7308b8cd44ecb2ed6a076a1af96d4c71691bc7f3ec",
+      "required": true
+    },
+    {
+      "path": "src/dermatofusion/experiments/surface.py",
+      "sha256": "a628f7a5f545e3f832e41642a8b38379e11f56c55ae60700fa7a40bb803d6c71",
+      "required": true
+    },
+    {
+      "path": "src/dermatofusion/experiments/ledger.py",
+      "sha256": "a4caa1642adead2e74050d1fab0f0845669e66abdf28e79ea9508514731c4325",
+      "required": true
+    },
+    {
+      "path": "src/dermatofusion/experiments/objective.py",
+      "sha256": "df825ac7117ce5b261b35ec1f135ebb3594f98242f17c46318cc297aee0db808",
+      "required": true
+    },
+    {
       "path": "splits/splits_commercial_osi/split_manifest.json",
       "sha256": "7109e746676c328944c91faebe512b93e1d80c1be56be647f381f74a26b49cb8",
+      "required": false
+    },
+    {
+      "path": "splits/splits_commercial_osi_v2/split_manifest.json",
+      "sha256": "474803f3a054eafe70d5a07e1168a055e4927e5e8e0060b906ea050e7c8304b5",
+      "required": false
+    },
+    {
+      "path": "splits/splits_commercial_plus_v2/split_manifest.json",
+      "sha256": "7a59fbb779418be79a572e5f976aed69eeef5a9e9b7d76f6d88b8c5495c3e55c",
+      "required": false
+    },
+    {
+      "path": "splits/splits_research_v2/split_manifest.json",
+      "sha256": "7a8664d800a8ff14c0c99fb6afdbb4eda895cda0cfd449e479df60efd60096cd",
       "required": false
     }
   ]

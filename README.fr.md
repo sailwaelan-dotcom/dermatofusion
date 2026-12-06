@@ -41,7 +41,12 @@
 
 ## Architecture & Études de Cas (ADRs)
 
-DermaFusion associe une **déduplication 4 niveaux**, l'**isolation de licences Dual-Track**, des **bundles signés Ed25519**, un **arbitre déterministe System 1** ([resolver.py](src/dermatofusion/decision/resolver.py)) et une **interface locale FastAPI + SQLite WAL hors-ligne** ([server.py](src/dermatofusion/app/server.py)) :
+DermaFusion associe une **déduplication 4 niveaux**, l'**isolation de licences Dual-Track**, des **bundles signés Ed25519**, un **arbitre déterministe System 1** ([resolver.py](src/dermatofusion/decision/resolver.py)) et une **interface locale FastAPI + SQLite WAL hors-ligne** ([server.py](src/dermatofusion/app/server.py)).
+
+**Gouvernance ML-Agentique Autonome** ([experiments/](src/dermatofusion/experiments/)) :
+- **Surface Immuable SHA-256** : `13` fichiers critiques (sécurité/config/harness) + `4` manifests v1/v2 scellés dans [immutable_surface.json](configs/experiments/immutable_surface.json) et vérifiés en CI.
+- **Boucle 4 Rôles & Critic Fail-Closed** : `Diagnostician -> Implementer -> CloudRunner -> Adversarial Critic` orchestrés par [campaign.py](src/dermatofusion/experiments/campaign.py) et [run_ml_campaign.py](.agents/workflows/run_ml_campaign.py).
+- **Verrou Holdout Contraignant** : `run-phase1-probes` et `eval-phase2-fusion` exigent `--hitl-approved-by` et un quota global de `3` promotions sur `experiments/*.jsonl` (**14 runs audités**, **11 `REVERT` / `PROMOTED_BLOCK`** archivés dans [ledger.jsonl](experiments/ledger.jsonl)).
 
 - **[Architecture Technique](docs/ARCHITECTURE.md)** | **[Référence CLI](docs/CLI_REFERENCE.md)** | **[Runbook Colab](docs/COLAB_RUNBOOK.md)** | **[Politique de Sécurité](SECURITY.md)**
 - **[ADR-001](docs/ADR_001_DATA_CLEANING.md)** — Nettoyage des 152 944 images ISIC, dédup 4 niveaux, plancher métadonnées.

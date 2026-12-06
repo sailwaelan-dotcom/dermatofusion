@@ -103,9 +103,9 @@ Consulte `MyDrive/dermatofusion/reports/phase1_*/phase1_probe_report.md` :
 
 ## 7. Phase 3 — Boucle ML-Agentique Headless (`ColabBackend`) & Incidents Connus
 
-L'adaptateur `ColabBackend` (`src/dermatofusion/experiments/backends.py`) sépare les deux paliers d'exécution sans aucun calcul ML sur le poste local :
-- **Palier 1 (`tier1_cpu`)** : provisionne une VM Colab CPU (`colab new -> upload -> exec -> download -> stop`), exécute `eval-inner-candidate` en validation interne hors tuiles TBP et coupe automatiquement la session en bloc `finally`.
-- **Palier 2 (`tier2_gpu`)** : bloqué mécaniquement par `HitlApprovalRequiredError` tant qu'un approbateur humain (`hitl_approved_by`) n'a pas validé le passage GPU ou la consommation d'une des 3 promotions externes.
+L'adaptateur `ColabBackend` (`src/dermatofusion/experiments/backends.py`) et l'orchestrateur `CampaignOrchestrator` (`src/dermatofusion/experiments/campaign.py`) séparent les deux paliers d'exécution sans aucun calcul ML sur le poste local :
+- **Palier 1 (`tier1_cpu`)** : provisionne une VM Colab CPU (`colab new -> upload -> exec -> download -> stop`), exécute `eval-inner-candidate` en validation interne hors tuiles TBP et coupe automatiquement la session en bloc `finally`. `ComputeJobSpec` valide strictement `job_id`, l'allowlist GPU et le confinement `/content/`.
+- **Palier 2 (`tier2_gpu`) & Verrou Holdout CLI** : bloqués mécaniquement par `HitlApprovalRequiredError` tant qu'un approbateur humain non automatisé (`--hitl-approved-by`) n'a pas validé le job GPU ou l'évaluation `run-phase1-probes`/`eval-phase2-fusion` sur `mskcc`/`hiba`/`sydney_rpa` (quota global dur `<= 3` sur `experiments/*.jsonl` via `--ledger`).
 
 ### Bonnes pratiques d'exploitation `google-colab-cli` (retours d'expérience ADR-002)
 - **Shadowing `/content/dermatofusion`** : toujours lancer les commandes Python distantes avec `cwd="/tmp"` et `PYTHONPATH="/content/dermatofusion/src"`, jamais depuis `/content`.

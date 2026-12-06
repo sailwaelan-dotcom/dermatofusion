@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from dermatofusion.experiments.ledger import HitlApprovalRequiredError
+from dermatofusion.experiments.ledger import validate_hitl_approver
+
+_VALID_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
+_ALLOWED_GPU_TYPES: frozenset[str] = frozenset({"T4", "L4", "A100", "V100", "H100"})
 
 
 class ComputeJobSpec(BaseModel):
@@ -22,7 +26,35 @@ class ComputeJobSpec(BaseModel):
     download_files: dict[str, Path] = Field(default_factory=dict)
     gpu_type: str | None = None
     hitl_approved_by: str | None = None
-    timeout_seconds: int = 1800
+    timeout_seconds: int = Field(default=1800, ge=10, le=14400)
+
+    @field_validator("job_id")
+    @classmethod
+    def _validate_job_id(cls, value: str) -> str:
+        if not _VALID_JOB_ID_RE.match(value):
+            raise ValueError(
+                f"Invalid job_id '{value}': must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,47}}$."
+            )
+        return value
+
+    @field_validator("gpu_type")
+    @classmethod
+    def _validate_gpu_type(cls, value: str | None) -> str | None:
+        if value is not None and value not in _ALLOWED_GPU_TYPES:
+            raise ValueError(
+                f"Unsupported gpu_type '{value}': must be one of {sorted(_ALLOWED_GPU_TYPES)}."
+            )
+        return value
+
+    @field_validator("upload_files", "download_files")
+    @classmethod
+    def _validate_remote_paths(cls, mapping: dict[str, Path]) -> dict[str, Path]:
+        for remote in mapping:
+            if not remote.startswith("/content/") or ".." in Path(remote).parts:
+                raise ValueError(
+                    f"Remote Colab path '{remote}' must stay confined under /content/."
+                )
+        return mapping
 
 
 class ComputeJobResult(BaseModel):
@@ -83,12 +115,8 @@ class ColabBackend:
         return cmd
 
     def _validate_hitl(self, spec: ComputeJobSpec) -> None:
-        if spec.tier == "tier2_gpu" and not (
-            spec.hitl_approved_by and spec.hitl_approved_by.strip()
-        ):
-            raise HitlApprovalRequiredError(
-                f"Job '{spec.job_id}' targets tier2_gpu without human hitl_approved_by."
-            )
+        if spec.tier == "tier2_gpu":
+            validate_hitl_approver(spec.hitl_approved_by)
 
     def run_job(self, spec: ComputeJobSpec) -> ComputeJobResult:
         """Provision a Colab session, upload inputs, run script, download outputs, and stop."""
@@ -186,12 +214,8 @@ class DryRunBackend:
 
     def run_job(self, spec: ComputeJobSpec) -> ComputeJobResult:
         """Validate job spec and HITL gate without allocating cloud compute."""
-        if spec.tier == "tier2_gpu" and not (
-            spec.hitl_approved_by and spec.hitl_approved_by.strip()
-        ):
-            raise HitlApprovalRequiredError(
-                f"Job '{spec.job_id}' targets tier2_gpu without human hitl_approved_by."
-            )
+        if spec.tier == "tier2_gpu":
+            validate_hitl_approver(spec.hitl_approved_by)
         return ComputeJobResult(
             job_id=spec.job_id,
             backend_name=self.name,

@@ -41,7 +41,12 @@
 
 ## Architecture & Engineering Case Studies
 
-DermaFusion couples **4-level patient/lesion/pHash64/DINOv2 deduplication**, **Dual-Track license isolation** (`commercial_osi`/`commercial_plus` vs `research_sota`), **Ed25519 Signed Model Bundles**, a **deterministic System 1 safety resolver** ([resolver.py](src/dermatofusion/decision/resolver.py)), and an **offline-first FastAPI + SQLite WAL workbench** ([server.py](src/dermatofusion/app/server.py)):
+DermaFusion couples **4-level patient/lesion/pHash64/DINOv2 deduplication**, **Dual-Track license isolation** (`commercial_osi`/`commercial_plus` vs `research_sota`), **Ed25519 Signed Model Bundles**, a **deterministic System 1 safety resolver** ([resolver.py](src/dermatofusion/decision/resolver.py)), and an **offline-first FastAPI + SQLite WAL workbench** ([server.py](src/dermatofusion/app/server.py)).
+
+**Autonomous ML-Agentic Governance** ([experiments/](src/dermatofusion/experiments/)):
+- **SHA-256 Immutable Surface**: `13` core safety/config/harness files + `4` v1/v2 split manifests sealed in [immutable_surface.json](configs/experiments/immutable_surface.json) and verified in CI.
+- **4-Role Loop & Fail-Closed Critic**: `Diagnostician -> Implementer -> CloudRunner -> Adversarial Critic` orchestrated by [campaign.py](src/dermatofusion/experiments/campaign.py) and [run_ml_campaign.py](.agents/workflows/run_ml_campaign.py).
+- **Binding Holdout Guard**: `run-phase1-probes` and `eval-phase2-fusion` enforce `--hitl-approved-by` and a global cap of `3` promotions across `experiments/*.jsonl` (**14 audited runs**, **11 `REVERT` / `PROMOTED_BLOCK`** archived in [ledger.jsonl](experiments/ledger.jsonl)).
 
 - **[Technical Architecture](docs/ARCHITECTURE.md)** | **[CLI Reference](docs/CLI_REFERENCE.md)** | **[Colab Runbook](docs/COLAB_RUNBOOK.md)** | **[Security Policy](SECURITY.md)**
 - **[ADR-001](docs/ADR_001_DATA_CLEANING.md)** — 152,944-image ISIC cleaning, 4-level dedup, metadata floor.

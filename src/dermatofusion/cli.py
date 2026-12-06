@@ -7,6 +7,8 @@ import io
 import json
 import sys
 import time
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -46,10 +48,13 @@ from dermatofusion.eval.metadata_baseline import (
 )
 from dermatofusion.eval.metrics import evaluate_policy_gates, load_policy_gate_config
 from dermatofusion.experiments import (
+    DEFAULT_REQUIRED_SURFACE_PATHS,
     CampaignPolicy,
     ExperimentLedger,
     InnerEvalSummary,
     LedgerEntry,
+    authorize_holdout_evaluation,
+    record_holdout_evaluation,
     run_inner_evaluation,
     save_inner_eval_report,
     verify_immutable_surface,
@@ -360,8 +365,16 @@ def _cmd_run_metadata_floor(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_phase1_probes(args: argparse.Namespace) -> int:
-    records = parquet_to_records(args.registry)
     manifest = load_split_manifest(args.splits)
+    holdout_sites = [fold.holdout_site for fold in manifest.folds]
+    touched_holdouts = authorize_holdout_evaluation(
+        holdout_sites,
+        ledger_path=args.ledger,
+        hitl_approved_by=args.hitl_approved_by,
+        surface_manifest=args.surface_manifest,
+    )
+
+    records = parquet_to_records(args.registry)
     track = load_track_config(args.track)
     policy = load_policy_gate_config(args.policy) if args.policy else None
     dedup_audit = (
@@ -395,6 +408,35 @@ def _cmd_run_phase1_probes(args: argparse.Namespace) -> int:
         artifacts_dir=artifacts_dir,
     )
     save_phase1_probe_report(report, args.output_dir)
+    if touched_holdouts:
+        hb_vals = [
+            f.vision_only_hard_biopsy_auroc
+            for f in report.folds
+            if f.vision_only_hard_biopsy_auroc is not None
+        ]
+        gs_vals = [
+            f.test_green_specificity for f in report.folds if f.test_green_specificity is not None
+        ]
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        run_id = args.run_id or f"holdout_phase1_{stamp}_{uuid.uuid4().hex[:6]}"
+        status = record_holdout_evaluation(
+            ledger_path=args.ledger,
+            run_id=run_id,
+            track_id=report.track_id,
+            command_name="run-phase1-probes",
+            touched_sites=touched_holdouts,
+            hitl_approved_by=str(args.hitl_approved_by),
+            external_report_path=str(args.output_dir / "phase1_probe_report.json"),
+            gate_decision=report.gate_verdict.decision if report.gate_verdict else "BLOCK_DEPLOY",
+            failed_checks=list(report.gate_verdict.failed_checks) if report.gate_verdict else [],
+            macro_auroc=report.macro_vision_auroc,
+            hard_biopsy_auroc=(sum(hb_vals) / len(hb_vals)) if hb_vals else None,
+            worst_green_specificity=min(gs_vals) if gs_vals else None,
+        )
+        print(
+            f"Recorded holdout audit '{run_id}' -> {args.ledger} "
+            f"(global_promotions={status.external_promotions_used}/3)"
+        )
     print(
         f"Phase 1 ({report.track_id} / {report.probe_type} / "
         f"backbones={','.join(report.backbone_keys)}): "
@@ -501,8 +543,16 @@ def _cmd_export_onnx(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval_phase2_fusion(args: argparse.Namespace) -> int:
-    records = parquet_to_records(args.registry)
     manifest = load_split_manifest(args.splits)
+    holdout_sites = [fold.holdout_site for fold in manifest.folds]
+    touched_holdouts = authorize_holdout_evaluation(
+        holdout_sites,
+        ledger_path=args.ledger,
+        hitl_approved_by=args.hitl_approved_by,
+        surface_manifest=args.surface_manifest,
+    )
+
+    records = parquet_to_records(args.registry)
     track = load_track_config(args.track)
     policy = load_policy_gate_config(args.policy) if args.policy else None
     report = evaluate_phase2_fusion(
@@ -523,6 +573,35 @@ def _cmd_eval_phase2_fusion(args: argparse.Namespace) -> int:
         policy=policy,
     )
     save_phase2_fusion_report(report, args.output_dir)
+    if touched_holdouts:
+        hb_vals = [
+            f.vision_only_hard_biopsy_auroc
+            for f in report.folds
+            if f.vision_only_hard_biopsy_auroc is not None
+        ]
+        gs_vals = [
+            f.test_green_specificity for f in report.folds if f.test_green_specificity is not None
+        ]
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        run_id = args.run_id or f"holdout_phase2_{stamp}_{uuid.uuid4().hex[:6]}"
+        status = record_holdout_evaluation(
+            ledger_path=args.ledger,
+            run_id=run_id,
+            track_id=report.track_id,
+            command_name="eval-phase2-fusion",
+            touched_sites=touched_holdouts,
+            hitl_approved_by=str(args.hitl_approved_by),
+            external_report_path=str(args.output_dir / "phase2_fusion_report.json"),
+            gate_decision=report.gate_verdict.decision if report.gate_verdict else "BLOCK_DEPLOY",
+            failed_checks=list(report.gate_verdict.failed_checks) if report.gate_verdict else [],
+            macro_auroc=report.macro_ensemble_auroc,
+            hard_biopsy_auroc=(sum(hb_vals) / len(hb_vals)) if hb_vals else None,
+            worst_green_specificity=min(gs_vals) if gs_vals else None,
+        )
+        print(
+            f"Recorded holdout audit '{run_id}' -> {args.ledger} "
+            f"(global_promotions={status.external_promotions_used}/3)"
+        )
     print(
         f"Phase 2 Fusion ({report.track_id}): macro_cnn={report.macro_cnn_auroc}, "
         f"macro_vit={report.macro_vit_auroc}, macro_ensemble={report.macro_ensemble_auroc}, "
@@ -589,10 +668,15 @@ def _cmd_package_bundle(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_surface(args: argparse.Namespace) -> int:
+    default_manifest = (args.root / "configs/experiments/immutable_surface.json").resolve()
+    expected_req = (
+        DEFAULT_REQUIRED_SURFACE_PATHS if args.manifest.resolve() == default_manifest else None
+    )
     res = verify_immutable_surface(
         args.manifest,
         root=args.root,
         require_optional=args.require_data,
+        expected_required_paths=expected_req,
     )
     if not res.passed:
         print("IMMUTABLE SURFACE CHECK FAILED:")
@@ -674,7 +758,17 @@ def _cmd_ledger_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_record_experiment(args: argparse.Namespace) -> int:
-    res = verify_immutable_surface(args.surface_manifest, root=Path("."))
+    default_manifest = Path("configs/experiments/immutable_surface.json").resolve()
+    expected_req = (
+        DEFAULT_REQUIRED_SURFACE_PATHS
+        if args.surface_manifest.resolve() == default_manifest
+        else None
+    )
+    res = verify_immutable_surface(
+        args.surface_manifest,
+        root=Path("."),
+        expected_required_paths=expected_req,
+    )
     if not res.passed:
         print("Refusing to record experiment: immutable surface check failed.")
         return 1
@@ -684,7 +778,11 @@ def _cmd_record_experiment(args: argparse.Namespace) -> int:
         max_external_promotions=args.max_external,
     )
     entry = LedgerEntry.model_validate_json(args.entry_json.read_text(encoding="utf-8"))
-    status = ExperimentLedger(args.ledger).record_entry(entry, policy)
+    status = ExperimentLedger(args.ledger).record_entry(
+        entry,
+        policy,
+        enforce_global_quota=True,
+    )
     print(
         f"Recorded '{entry.hypothesis.run_id}' ({entry.final_status}). "
         f"Tier1={status.tier1_runs}/{policy.max_tier1_iterations}, "
@@ -930,6 +1028,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_p1.add_argument("--cbr-top-k", type=int, default=5)
     p_p1.add_argument("--save-artifacts", action=argparse.BooleanOptionalAction, default=True)
     p_p1.add_argument("--policy", type=Path, default=Path("configs/gates/policy_gates.yaml"))
+    p_p1.add_argument("--ledger", type=Path, default=Path("experiments/ledger.jsonl"))
+    p_p1.add_argument("--hitl-approved-by", type=str, default=None)
+    p_p1.add_argument("--run-id", type=str, default=None)
+    p_p1.add_argument(
+        "--surface-manifest",
+        type=Path,
+        default=Path("configs/experiments/immutable_surface.json"),
+    )
     p_p1.add_argument("--output-dir", type=Path, required=True)
     p_p1.set_defaults(func=_cmd_run_phase1_probes)
 
@@ -1029,6 +1135,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
     )
     p_f2.add_argument("--policy", type=Path, default=Path("configs/gates/policy_gates.yaml"))
+    p_f2.add_argument("--ledger", type=Path, default=Path("experiments/ledger.jsonl"))
+    p_f2.add_argument("--hitl-approved-by", type=str, default=None)
+    p_f2.add_argument("--run-id", type=str, default=None)
+    p_f2.add_argument(
+        "--surface-manifest",
+        type=Path,
+        default=Path("configs/experiments/immutable_surface.json"),
+    )
     p_f2.add_argument("--output-dir", type=Path, required=True)
     p_f2.set_defaults(func=_cmd_eval_phase2_fusion)
 

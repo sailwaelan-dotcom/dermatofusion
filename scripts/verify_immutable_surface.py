@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from dermatofusion.experiments.surface import (
+    DEFAULT_REQUIRED_SURFACE_PATHS,
     build_immutable_surface_manifest,
     save_immutable_surface_manifest,
     verify_immutable_surface,
@@ -38,10 +39,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"IMMUTABLE SURFACE CHECK FAILED: missing manifest {args.manifest}")
         return 1
 
+    default_manifest = (args.root / "configs/experiments/immutable_surface.json").resolve()
+    expected_req = (
+        DEFAULT_REQUIRED_SURFACE_PATHS if args.manifest.resolve() == default_manifest else None
+    )
     res = verify_immutable_surface(
         args.manifest,
         root=args.root,
         require_optional=args.require_data,
+        expected_required_paths=expected_req,
     )
     if not res.passed:
         print("IMMUTABLE SURFACE CHECK FAILED:")
