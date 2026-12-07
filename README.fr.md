@@ -7,7 +7,8 @@
 ![Statut: Research Use Only](https://img.shields.io/badge/Statut-Research%20Use%20Only%20(BLOCK__DEPLOY)-red)
 
 > **Research Use Only (RUO) — Prototype hors usage clinique (non certifié SaMD / CE / FDA).**  
-> **Constat direct** : à 98 % de sensibilité sur l'hôpital le plus difficile (`sydney_rpa`), **93 à 98 % des lésions bénignes partent encore en revue dermatologique** (`Green Spec = 2–6 %`). Le modèle mono-image ne trie pas encore de façon autonome, d'où le verrou automatique **`BLOCK_DEPLOY`**.
+> **Constat direct** : à 98 % de sensibilité sur l'hôpital le plus difficile (`sydney_rpa`), **93 à 98 % des lésions bénignes partent encore en revue dermatologique** (`Green Spec = 2–6 %`). Le modèle mono-image ne trie pas encore de façon autonome, d'où le verrou automatique **`BLOCK_DEPLOY`**.  
+> **Filiation (Acte II) :** Construit dans le prolongement de l'architecture de découplage dérivée dans [medgemma-dermato](https://github.com/sailwaelan-dotcom/medgemma-dermato) ([ADR-002](https://github.com/sailwaelan-dotcom/medgemma-dermato/blob/main/docs/ADR_002_target_production_architecture.md)) — passage d'un stress-test mono-hôpital (`n=200`) à une évaluation multi-hôpitaux 5-fold LOHO sur 152 944 images et son moteur déterministe.
 
 ---
 

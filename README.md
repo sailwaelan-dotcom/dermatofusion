@@ -7,7 +7,8 @@
 ![Status: Research Use Only](https://img.shields.io/badge/Status-Research%20Use%20Only%20(BLOCK__DEPLOY)-red)
 
 > **Research Use Only (RUO) — Not a Medical Device (SaMD / CE / FDA).**  
-> **Bottom line**: At 98% sensitivity on the hardest hospital cohort (`sydney_rpa`), **93–98% of benign lesions are still routed to dermatologist review** (`Green Spec = 2–6%`). The single-image model does not safely clear low-risk cases yet, so our Policy-as-Code gates enforce **`BLOCK_DEPLOY`**.
+> **Bottom line**: At 98% sensitivity on the hardest hospital cohort (`sydney_rpa`), **93–98% of benign lesions are still routed to dermatologist review** (`Green Spec = 2–6%`). The single-image model does not safely clear low-risk cases yet, so our Policy-as-Code gates enforce **`BLOCK_DEPLOY`**.  
+> **Lineage (Act II):** Built from the VLM-decoupling architecture derived in [medgemma-dermato](https://github.com/sailwaelan-dotcom/medgemma-dermato) ([ADR-002](https://github.com/sailwaelan-dotcom/medgemma-dermato/blob/main/docs/ADR_002_target_production_architecture.md)) — scaling from a single-hospital stress-test (`n=200`) to a 152,944-image, 5-hospital LOHO evaluation & deterministic safety system.
 
 ---
 
